@@ -1,16 +1,22 @@
-﻿[project]
+[project]
 name = "hamsat"
-version = "0.1.0"
-description = "HamSat Native Satellite Tracker"
-requires-python = ">=3.10"
-dependencies = ["flet", "sgp4", "flet-geolocator"]
+version = "1.0.0"
+description = "Standalone Native Ham Satellite Tracker & Doppler Calculator"
+requires-python = ">=3.9"
+dependencies = [
+    "flet>=1.0.0",
+    "flet-geolocator>=0.1.0",
+    "sgp4>=2.23"
+]
 
 [tool.flet]
 org = "com.wsns675"
 product = "HamSat"
+company = "WSNS675"
+copyright = "Copyright (C) 2026 WSNS675"
 
-[tool.flet.android]
-adaptive_icon_background = "#0b1220"
+[tool.flet.app]
+path = "src"
 
 [tool.flet.android.permission]
 "android.permission.INTERNET" = true
