@@ -1,0 +1,39 @@
+﻿name: Build HamSat Android APK
+on:
+  workflow_dispatch:
+  push:
+    branches: [ main ]
+jobs:
+  build-apk:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+      - uses: actions/setup-java@v5
+        with:
+          distribution: 'temurin'
+          java-version: '17'
+      - name: Install Flet and dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install flet sgp4 flet-geolocator
+      - name: Set up compatible Flutter SDK
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y curl unzip xz-utils zip libglu1-mesa clang cmake ninja-build pkg-config libgtk-3-dev
+          FLUTTER_VER=$(python -c "import flet.version; print(getattr(flet.version, 'flutter_version', '3.47.9'))" 2>/dev/null || echo "3.47.9")
+          git clone https://github.com -b "$FLUTTER_VER" --depth 1 "$HOME/flutter" || git clone https://github.com -b "3.47.9" --depth 1 "$HOME/flutter"
+          echo "$HOME/flutter/bin" >> "$GITHUB_PATH"
+          "$HOME/flutter/bin/flutter" precache --android
+          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses || true
+      - name: Verify files and build APK
+        run: |
+          ls -la
+          flet build apk --project hamsat --product "HamSat" --org "com.wsns675" --verbose
+      - name: Upload APK artifact
+        uses: actions/upload-artifact@v6
+        with:
+          name: HamSat-Android-APK
+          path: build/apk/*.apk

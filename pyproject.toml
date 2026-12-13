@@ -1,0 +1,19 @@
+﻿[project]
+name = "hamsat"
+version = "0.1.0"
+description = "HamSat Native Satellite Tracker"
+requires-python = ">=3.10"
+dependencies = ["flet", "sgp4", "flet-geolocator"]
+
+[tool.flet]
+org = "com.wsns675"
+product = "HamSat"
+
+[tool.flet.android]
+adaptive_icon_background = "#0b1220"
+
+[tool.flet.android.permission]
+"android.permission.INTERNET" = true
+"android.permission.ACCESS_NETWORK_STATE" = true
+"android.permission.ACCESS_FINE_LOCATION" = true
+"android.permission.ACCESS_COARSE_LOCATION" = true
