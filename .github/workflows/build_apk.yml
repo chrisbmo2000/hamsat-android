@@ -28,21 +28,8 @@ jobs:
           python -m pip install --upgrade pip
           pip install flet sgp4 flet-geolocator
 
-      - name: Set up compatible Flutter SDK for Flet
+      - name: Build Android APK
         run: |
-          sudo apt-get update
-          sudo apt-get install -y curl unzip xz-utils zip libglu1-mesa clang cmake ninja-build pkg-config libgtk-3-dev
-          FLUTTER_VER=$(python -c "import flet.version; print(getattr(flet.version, 'flutter_version', '3.47.9'))" 2>/dev/null || echo "3.47.9")
-          echo "Detected Flet target Flutter version: $FLUTTER_VER"
-          git clone https://github.com/flutter/flutter.git -b "$FLUTTER_VER" --depth 1 "$HOME/flutter" || git clone https://github.com/flutter/flutter.git -b "3.47.9" --depth 1 "$HOME/flutter"
-          echo "$HOME/flutter/bin" >> "$GITHUB_PATH"
-          "$HOME/flutter/bin/flutter" --version
-          "$HOME/flutter/bin/flutter" precache --android
-          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses || true
-
-      - name: Verify files and build APK
-        run: |
-          ls -la
           flet build apk --project hamsat --product "HamSat" --org "com.wsns675" --verbose
 
       - name: Upload APK artifact
