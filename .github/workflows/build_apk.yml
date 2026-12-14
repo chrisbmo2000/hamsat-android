@@ -28,14 +28,25 @@ jobs:
           python -m pip install --upgrade pip
           pip install flet sgp4 flet-geolocator
 
+      - name: Pre-install Flutter 3.47.9 and accept Android licenses
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y curl unzip xz-utils zip libglu1-mesa clang cmake ninja-build pkg-config libgtk-3-dev
+          mkdir -p "$HOME/flutter"
+          git clone https://github.com/flutter/flutter.git -b "3.47.9" --depth 1 "$HOME/flutter/3.47.9"
+          echo "$HOME/flutter/3.47.9/bin" >> "$GITHUB_PATH"
+          "$HOME/flutter/3.47.9/bin/flutter" config --no-version-check --suppress-analytics --enable-android
+          "$HOME/flutter/3.47.9/bin/flutter" precache --android
+          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses || true
+          "$HOME/flutter/3.47.9/bin/flutter" doctor -v || true
+
       - name: Prepare app structure and build APK
         run: |
-          set -o pipefail
           mkdir -p app_src/src
           cp main.py app_src/src/main.py
           cp icon.png app_src/src/icon.png
           cp pyproject.toml app_src/pyproject.toml
-          flet build apk app_src --module-name main --project hamsat --product "HamSat" --org "com.wsns675" --yes --verbose ||           printf "y\n" | flet build apk app_src --module-name main --project hamsat --product "HamSat" --org "com.wsns675" --verbose
+          flet build apk app_src --module-name main --project hamsat --product "HamSat" --org "com.wsns675" --verbose
 
       - name: Upload APK artifact
         uses: actions/upload-artifact@v6
