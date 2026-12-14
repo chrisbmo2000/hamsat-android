@@ -12,11 +12,6 @@ import flet as ft
 from sgp4.api import Satrec, jday
 
 try:
-    import flet.canvas as cv
-except Exception:
-    cv = getattr(ft, "canvas", None)
-
-try:
     import flet_geolocator as ftg
 except Exception:
     ftg = None
@@ -266,15 +261,13 @@ def main(page: ft.Page):
     tx_text = ft.Text("TX: ---.--- MHz", size=16, weight=ft.FontWeight.BOLD, color="#f59e0b")
     pos_text = ft.Text("AZ: --- deg | EL: --- deg | RNG: ---- km", size=13, color="#cbd5e1")
 
-    radar_canvas = cv.Canvas(width=260, height=260) if cv else None
-    radar_stack = ft.Stack(width=260, height=260)
+    radar_stack = ft.Stack(width=240, height=240)
     pass_list = ft.Column(spacing=6)
     sat_dropdown = ft.Dropdown(
         label="Satellite",
         value=str(selected_norad),
         options=[ft.dropdown.Option(str(s["norad"]), s["name"]) for s in cfg["sats"]],
-        width=200,
-        dense=True,
+        width=180,
     )
 
     def on_sat_change(e):
@@ -362,42 +355,17 @@ def main(page: ft.Page):
             pass
 
     def draw_radar(pts, cur_az, cur_el):
-        cx, cy, rad = 130.0, 130.0, 112.0
-        if radar_canvas is not None:
-            shapes = [
-                cv.Circle(cx, cy, rad, paint=ft.Paint(color="#0f172a", style=ft.PaintingStyle.FILL)),
-                cv.Circle(cx, cy, rad, paint=ft.Paint(color="#334155", stroke_width=1.5, style=ft.PaintingStyle.STROKE)),
-                cv.Circle(cx, cy, rad * 0.66, paint=ft.Paint(color="#1e293b", stroke_width=1, style=ft.PaintingStyle.STROKE)),
-                cv.Circle(cx, cy, rad * 0.33, paint=ft.Paint(color="#1e293b", stroke_width=1, style=ft.PaintingStyle.STROKE)),
-                cv.Line(cx - rad, cy, cx + rad, cy, paint=ft.Paint(color="#1e293b", stroke_width=1)),
-                cv.Line(cx, cy - rad, cx, cy + rad, paint=ft.Paint(color="#1e293b", stroke_width=1)),
-            ]
-            if len(pts) > 1:
-                for i in range(len(pts) - 1):
-                    az1, el1 = pts[i]
-                    az2, el2 = pts[i + 1]
-                    r1 = rad * (1.0 - max(0.0, el1) / 90.0)
-                    r2 = rad * (1.0 - max(0.0, el2) / 90.0)
-                    x1 = cx + r1 * math.sin(math.radians(az1))
-                    y1 = cy - r1 * math.cos(math.radians(az1))
-                    x2 = cx + r2 * math.sin(math.radians(az2))
-                    y2 = cy - r2 * math.cos(math.radians(az2))
-                    shapes.append(cv.Line(x1, y1, x2, y2, paint=ft.Paint(color="#38bdf8", stroke_width=2)))
-            if cur_el >= 0.0:
-                rr = rad * (1.0 - min(90.0, cur_el) / 90.0)
-                sx = cx + rr * math.sin(math.radians(cur_az))
-                sy = cy - rr * math.cos(math.radians(cur_az))
-                shapes.append(cv.Circle(sx, sy, 6, paint=ft.Paint(color="#22c55e", style=ft.PaintingStyle.FILL)))
-            radar_canvas.shapes = shapes
-            return
-
-        # Fallback Stack-based polar radar if canvas is unavailable
+        cx, cy, rad = 120.0, 120.0, 102.0
         ctrls = [
             ft.Container(width=rad * 2, height=rad * 2, left=cx - rad, top=cy - rad, bgcolor="#0f172a", border_radius=rad, border=border_all(1.5, "#334155")),
             ft.Container(width=rad * 1.32, height=rad * 1.32, left=cx - rad * 0.66, top=cy - rad * 0.66, border_radius=rad * 0.66, border=border_all(1, "#1e293b")),
             ft.Container(width=rad * 0.66, height=rad * 0.66, left=cx - rad * 0.33, top=cy - rad * 0.33, border_radius=rad * 0.33, border=border_all(1, "#1e293b")),
             ft.Container(width=rad * 2, height=1, left=cx - rad, top=cy, bgcolor="#1e293b"),
             ft.Container(width=1, height=rad * 2, left=cx, top=cy - rad, bgcolor="#1e293b"),
+            ft.Container(content=ft.Text("N", size=11, color="#94a3b8", weight=ft.FontWeight.BOLD), left=cx - 4, top=2),
+            ft.Container(content=ft.Text("S", size=11, color="#94a3b8", weight=ft.FontWeight.BOLD), left=cx - 4, top=224),
+            ft.Container(content=ft.Text("E", size=11, color="#94a3b8", weight=ft.FontWeight.BOLD), left=226, top=cy - 7),
+            ft.Container(content=ft.Text("W", size=11, color="#94a3b8", weight=ft.FontWeight.BOLD), left=4, top=cy - 7),
         ]
         for az_p, el_p in pts[::2]:
             rp = rad * (1.0 - max(0.0, el_p) / 90.0)
@@ -572,19 +540,15 @@ def main(page: ft.Page):
     header = ft.Container(
         content=ft.Column(
             [
+                ft.Text("HamSat Native", size=18, weight=ft.FontWeight.BOLD, color="#f8fafc"),
+                grid_text,
                 ft.Row(
                     [
-                        ft.Column([ft.Text("HamSat Native", size=18, weight=ft.FontWeight.BOLD, color="#f8fafc"), grid_text], spacing=2),
-                        ft.Row(
-                            [
-                                ft.Button("GPS", on_click=on_gps_click),
-                                ft.Button("Logs", on_click=on_view_logs),
-                                ft.Button("Set", on_click=on_settings_click),
-                            ],
-                            spacing=4,
-                        ),
+                        ft.Button("GPS", on_click=on_gps_click),
+                        ft.Button("Logs", on_click=on_view_logs),
+                        ft.Button("Set", on_click=on_settings_click),
                     ],
-                    alignment=ft.MainAxisAlignment.SPACE_BETWEEN,
+                    spacing=6,
                 ),
                 wx_text,
                 status_text,
@@ -593,6 +557,7 @@ def main(page: ft.Page):
         ),
         padding=pad_sym(vertical=10, horizontal=12),
         bgcolor="#111827",
+        border_radius=8,
         border=border_all(1, "#1e293b"),
     )
 
@@ -601,7 +566,8 @@ def main(page: ft.Page):
             [
                 ft.Row([sat_dropdown, ft.Button("Log QSO", on_click=on_log_click)], alignment=ft.MainAxisAlignment.SPACE_BETWEEN),
                 sat_title,
-                ft.Row([rx_text, tx_text], alignment=ft.MainAxisAlignment.SPACE_BETWEEN),
+                rx_text,
+                tx_text,
                 pos_text,
             ],
             spacing=6,
@@ -612,9 +578,8 @@ def main(page: ft.Page):
         border=border_all(1, "#1e293b"),
     )
 
-    radar_widget = radar_canvas if radar_canvas is not None else radar_stack
     radar_card = ft.Container(
-        content=ft.Column([radar_widget], horizontal_alignment=ft.CrossAxisAlignment.CENTER),
+        content=ft.Column([radar_stack], horizontal_alignment=ft.CrossAxisAlignment.CENTER),
         padding=8,
         bgcolor="#111827",
         border_radius=8,
@@ -623,22 +588,18 @@ def main(page: ft.Page):
 
     page.scroll = ft.ScrollMode.AUTO
     page.add(
-        ft.SafeArea(
-            content=ft.Container(
-                content=ft.Column(
-                    [
-                        header,
-                        doppler_card,
-                        radar_card,
-                        ft.Text("Upcoming Passes (12h)", size=14, weight=ft.FontWeight.BOLD, color="#e2e8f0"),
-                        pass_list,
-                    ],
-                    spacing=10,
-                ),
-                padding=10,
+        ft.Container(
+            content=ft.Column(
+                [
+                    header,
+                    doppler_card,
+                    radar_card,
+                    ft.Text("Upcoming Passes (12h)", size=14, weight=ft.FontWeight.BOLD, color="#e2e8f0"),
+                    pass_list,
+                ],
+                spacing=10,
             ),
-            top=True,
-            bottom=True,
+            padding=ft.Padding(left=12, top=42, right=12, bottom=24) if hasattr(ft, "Padding") else ft.padding.only(left=12, top=42, right=12, bottom=24),
         )
     )
 
