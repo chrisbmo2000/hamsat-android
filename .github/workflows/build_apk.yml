@@ -28,13 +28,17 @@ jobs:
           python -m pip install --upgrade pip
           pip install flet sgp4 flet-geolocator
 
-      - name: Verify files and build APK
+      - name: Prepare app structure and build APK
         run: |
-          ls -la
-          yes | flet build apk . --module-name main --project hamsat --product "HamSat" --org "com.wsns675" --verbose
+          mkdir -p app_src/src
+          cp main.py app_src/src/main.py
+          cp icon.png app_src/src/icon.png
+          cp pyproject.toml app_src/pyproject.toml
+          ls -la app_src app_src/src
+          yes | flet build apk app_src --module-name main --project hamsat --product "HamSat" --org "com.wsns675" --verbose
 
       - name: Upload APK artifact
         uses: actions/upload-artifact@v6
         with:
           name: HamSat-Android-APK
-          path: build/apk/*.apk
+          path: app_src/build/apk/*.apk
