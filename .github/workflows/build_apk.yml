@@ -30,12 +30,12 @@ jobs:
 
       - name: Prepare app structure and build APK
         run: |
+          set -o pipefail
           mkdir -p app_src/src
           cp main.py app_src/src/main.py
           cp icon.png app_src/src/icon.png
           cp pyproject.toml app_src/pyproject.toml
-          ls -la app_src app_src/src
-          yes | flet build apk app_src --module-name main --project hamsat --product "HamSat" --org "com.wsns675" --verbose
+          flet build apk app_src --module-name main --project hamsat --product "HamSat" --org "com.wsns675" --yes --verbose ||           printf "y\n" | flet build apk app_src --module-name main --project hamsat --product "HamSat" --org "com.wsns675" --verbose
 
       - name: Upload APK artifact
         uses: actions/upload-artifact@v6
