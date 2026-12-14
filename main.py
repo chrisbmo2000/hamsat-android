@@ -42,11 +42,11 @@ def latlon_to_grid(lat, lon):
     s1 = str(int((lon % 20) // 2))
     s2 = str(int((lat % 10) // 1))
     sub1 = chr(ord("a") + int(((lon % 2) * 60) // 5))
-    sub2 = chr(ord("a") + int(((lat % 1) * 60) // 2.5))
+    sub2 = chr(ord("a") + int(((lat % 10) * 60) // 2.5))
     return f"{f1}{f2}{s1}{s2}{sub1}{sub2}"
 
 
-def load_station():
+def load_station(storage_dir="."):
     cfg = {
         "callsign": "WSNS675",
         "lat": 38.5767,
@@ -54,9 +54,10 @@ def load_station():
         "min_el": 10.0,
         "sats": DEFAULT_SATS,
     }
-    if os.path.exists(STATION_FILE):
+    path = os.path.join(storage_dir, STATION_FILE)
+    if os.path.exists(path):
         try:
-            with open(STATION_FILE, "r", encoding="utf-8") as f:
+            with open(path, "r", encoding="utf-8") as f:
                 data = json.load(f)
                 cfg.update(data)
         except Exception:
@@ -64,9 +65,10 @@ def load_station():
     return cfg
 
 
-def save_station(cfg):
+def save_station(cfg, storage_dir="."):
+    path = os.path.join(storage_dir, STATION_FILE)
     try:
-        with open(STATION_FILE, "w", encoding="utf-8") as f:
+        with open(path, "w", encoding="utf-8") as f:
             json.dump(cfg, f, indent=2)
     except Exception:
         pass
@@ -207,7 +209,16 @@ def main(page: ft.Page):
     page.bgcolor = "#0b1220"
     page.padding = 0
 
-    cfg = load_station()
+    storage_dir = os.environ.get("FLET_APP_STORAGE_DATA") or "."
+    try:
+        os.makedirs(storage_dir, exist_ok=True)
+    except Exception:
+        storage_dir = "."
+
+    tle_path = os.path.join(storage_dir, TLE_CACHE_FILE)
+    adif_path = os.path.join(storage_dir, ADIF_LOG_FILE)
+
+    cfg = load_station(storage_dir)
     satrecs = {}
     selected_norad = cfg["sats"][0]["norad"]
     weather = {"kp": "--", "sfi": "--", "sky": "--", "temp": "--"}
@@ -251,12 +262,12 @@ def main(page: ft.Page):
     pos_text = ft.Text("AZ: --- deg | EL: --- deg | RNG: ---- km", size=13, color="#cbd5e1")
 
     radar_canvas = ft.canvas.Canvas(width=260, height=260)
-    pass_list = ft.Column(spacing=6, scroll=ft.ScrollMode.AUTO, height=210)
+    pass_list = ft.Column(spacing=6)
     sat_dropdown = ft.Dropdown(
         label="Satellite",
         value=str(selected_norad),
         options=[ft.dropdown.Option(str(s["norad"]), s["name"]) for s in cfg["sats"]],
-        width=210,
+        width=200,
         dense=True,
     )
 
@@ -269,9 +280,9 @@ def main(page: ft.Page):
 
     def update_tles():
         nonlocal status_msg
-        if os.path.exists(TLE_CACHE_FILE):
+        if os.path.exists(tle_path):
             try:
-                with open(TLE_CACHE_FILE, "r", encoding="utf-8") as f:
+                with open(tle_path, "r", encoding="utf-8") as f:
                     cache = json.load(f)
                 for k, v in cache.items():
                     satrecs[int(k)] = Satrec.twoline2rv(v[0], v[1])
@@ -287,7 +298,7 @@ def main(page: ft.Page):
                     cache[str(norad)] = [lines[i + 1], lines[i + 2]]
                     satrecs[norad] = Satrec.twoline2rv(lines[i + 1], lines[i + 2])
             if cache:
-                with open(TLE_CACHE_FILE, "w", encoding="utf-8") as f:
+                with open(tle_path, "w", encoding="utf-8") as f:
                     json.dump(cache, f)
                 status_msg = f"TLE synced ({len(cache)} sats)"
         except Exception:
@@ -442,7 +453,7 @@ def main(page: ft.Page):
             except Exception:
                 pass
         if updated:
-            save_station(cfg)
+            save_station(cfg, storage_dir)
             status_msg = f"GPS locked: {latlon_to_grid(cfg['lat'], cfg['lon'])}"
             threading.Thread(target=update_weather, daemon=True).start()
         else:
@@ -474,7 +485,7 @@ def main(page: ft.Page):
             if g_w:
                 rec += f"<GRIDSQUARE:{len(g_w)}>{g_w}"
             rec += "<EOR>\n"
-            with open(ADIF_LOG_FILE, "a", encoding="utf-8") as f:
+            with open(adif_path, "a", encoding="utf-8") as f:
                 f.write(rec)
             close_dlg()
 
@@ -490,8 +501,8 @@ def main(page: ft.Page):
 
     def on_view_logs(e):
         content_str = "No QSOs logged yet."
-        if os.path.exists(ADIF_LOG_FILE):
-            with open(ADIF_LOG_FILE, "r", encoding="utf-8") as f:
+        if os.path.exists(adif_path):
+            with open(adif_path, "r", encoding="utf-8") as f:
                 raw = f.read().strip()
                 if raw:
                     content_str = raw
@@ -514,7 +525,7 @@ def main(page: ft.Page):
                 cfg["lat"] = float(lat_f.value)
                 cfg["lon"] = float(lon_f.value)
                 cfg["min_el"] = float(el_f.value)
-                save_station(cfg)
+                save_station(cfg, storage_dir)
             except Exception:
                 pass
             close_dlg()
@@ -579,23 +590,31 @@ def main(page: ft.Page):
         bgcolor="#111827",
         border_radius=8,
         border=border_all(1, "#1e293b"),
-        alignment=ft.Alignment.CENTER if hasattr(ft, "Alignment") else ft.alignment.center,
     )
 
-    body = ft.Column(
-        [
-            header,
-            doppler_card,
-            radar_card,
-            ft.Text("Upcoming Passes (12h)", size=14, weight=ft.FontWeight.BOLD, color="#e2e8f0"),
-            pass_list,
-        ],
-        spacing=10,
-        scroll=ft.ScrollMode.AUTO,
-        expand=True,
+    page.scroll = ft.ScrollMode.AUTO
+    page.add(
+        ft.SafeArea(
+            content=ft.Container(
+                content=ft.Column(
+                    [
+                        header,
+                        doppler_card,
+                        radar_card,
+                        ft.Text("Upcoming Passes (12h)", size=14, weight=ft.FontWeight.BOLD, color="#e2e8f0"),
+                        pass_list,
+                    ],
+                    spacing=10,
+                ),
+                padding=10,
+            ),
+            top=True,
+            bottom=True,
+        )
     )
 
-    page.add(ft.SafeArea(content=ft.Container(content=body, padding=10), top=True, bottom=True, expand=True))
+    draw_radar([], 0.0, -1.0)
+    page.update()
 
     def bg_worker():
         update_tles()
