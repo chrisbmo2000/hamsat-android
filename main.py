@@ -802,8 +802,7 @@ def main(page: ft.Page):
             )
             if their_grid:
                 rec += f"<GRIDSQUARE:{len(their_grid)}>{their_grid} "
-            rec += "<EOR>
-"
+            rec += "<EOR>\n"
 
             with open(ADIF_FILE, "a", encoding="utf-8") as f:
                 f.write(rec)
