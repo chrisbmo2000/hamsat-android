@@ -1,69 +1,83 @@
-#!/usr/bin/env python3
-"""
-HamSatNative-v6.py - 100% Native Standalone Mobile & Desktop App (Flet 1.0+ Compatible)
-Includes One-Tap Native GPS (flet-geolocator) + IP/Fallback Location for Desktop
-
-Run on Windows/Linux/Mac:
-  python HamSatNative-v6.py
-
-Build as a standalone Android APK:
-  Update build_apk.ps1 to copy HamSatNative-v6.py -> src\main.py
-"""
+import asyncio
+import json
+import math
+import os
+import re
+import ssl
+import threading
+import time
+import urllib.request
+from datetime import datetime, timedelta, timezone
 
 import flet as ft
 import flet.canvas as cv
-import urllib.request
-import ssl
-import json
-import math
-import time
-import os
-import re
-import threading
-from datetime import datetime, timezone
 from sgp4.api import Satrec, jday
 
-# Optional native Geolocator (flet-geolocator)
 try:
     import flet_geolocator as ftg
-    HAS_FTG = True
-except ImportError:
-    ftg = getattr(ft, "Geolocator", None)
-    HAS_FTG = ftg is not None
+    HAS_GEOLOCATOR = True
+except Exception:
+    ftg = None
+    HAS_GEOLOCATOR = False
 
-BASE_DIR = os.path.dirname(os.path.abspath(__file__))
-TLE_FILE = os.path.join(BASE_DIR, "hamsat_native_tle.json")
+
+def get_storage_dir():
+    for env_key in ("FLET_APP_STORAGE_DATA", "ANDROID_DATA"):
+        val = os.environ.get(env_key)
+        if val and os.path.isdir(val):
+            return val
+    return os.path.dirname(os.path.abspath(__file__))
+
+
+BASE_DIR = get_storage_dir()
 STATION_FILE = os.path.join(BASE_DIR, "hamsat_native_station.json")
-LOG_FILE = os.path.join(BASE_DIR, "hamsat_native_log.adi")
+TLE_CACHE_FILE = os.path.join(BASE_DIR, "hamsat_native_tle.json")
+ADIF_FILE = os.path.join(BASE_DIR, "hamsat_native_log.adi")
 
 DEFAULT_STATION = {
     "callsign": "WSNS675",
-    "lat": 38.9517,
-    "lon": -92.3341,
-    "alt_m": 230.0,
-    "min_el": 10.0
+    "lat": 38.5767,
+    "lon": -92.1735,
+    "alt": 210.0,
+    "min_el": 10.0,
 }
 
 SATELLITES = [
-    {"name": "ISS (ZARYA)", "norad": 25544, "dn": 145.800, "up": 145.990, "tone": "67.0", "mode": "FM Voice / SSTV", "cat": "FM"},
-    {"name": "ISS APRS",    "norad": 25544, "dn": 145.825, "up": 145.825, "tone": "None", "mode": "1200bd Packet", "cat": "DATA"},
-    {"name": "SO-50",       "norad": 27607, "dn": 436.795, "up": 145.850, "tone": "67.0", "mode": "FM Voice (74.4 arm)", "cat": "FM"},
-    {"name": "AO-91",       "norad": 43017, "dn": 145.960, "up": 435.250, "tone": "67.0", "mode": "FM Voice", "cat": "FM"},
-    {"name": "AO-123",      "norad": 61781, "dn": 435.400, "up": 145.850, "tone": "67.0", "mode": "FM Voice", "cat": "FM"},
-    {"name": "SO-131",      "norad": 62391, "dn": 436.500, "up": 145.880, "tone": "67.0", "mode": "FM Voice", "cat": "FM"},
-    {"name": "PO-101",      "norad": 43678, "dn": 145.900, "up": 437.500, "tone": "141.3", "mode": "FM Voice", "cat": "FM"},
-    {"name": "CAS-3H",      "norad": 40908, "dn": 437.200, "up": 145.875, "tone": "None", "mode": "FM / CW", "cat": "FM"},
-    {"name": "RS-44",       "norad": 44909, "dn": 435.640, "up": 145.965, "tone": "None", "mode": "Linear SSB", "cat": "LINEAR"},
-    {"name": "AO-73",       "norad": 39444, "dn": 145.935, "up": 435.150, "tone": "None", "mode": "Linear SSB", "cat": "LINEAR"},
-    {"name": "METEOR-M2 3", "norad": 57166, "dn": 137.900, "up": 0.0,     "tone": "None", "mode": "LRPT WX Image", "cat": "WX"},
-    {"name": "METEOR-M2 4", "norad": 59051, "dn": 137.900, "up": 0.0,     "tone": "None", "mode": "LRPT WX Image", "cat": "WX"},
-    {"name": "HUBBLE (HST)","norad": 20580, "dn": 0.0,     "up": 0.0,     "tone": "None", "mode": "Visual Only", "cat": "VIS"}
+    {"name": "ISS (ZARYA)", "norad": 25544, "down_mhz": 145.800, "up_mhz": 145.990, "mode": "FM Voice / APRS"},
+    {"name": "SO-50", "norad": 27607, "down_mhz": 436.795, "up_mhz": 145.850, "mode": "FM Tone 67.0Hz"},
+    {"name": "AO-91", "norad": 43017, "down_mhz": 145.960, "up_mhz": 435.250, "mode": "FM Tone 67.0Hz"},
+    {"name": "AO-92", "norad": 43137, "down_mhz": 145.880, "up_mhz": 435.350, "mode": "FM Tone 67.0Hz"},
+    {"name": "PO-101 (DIWATA-2)", "norad": 43678, "down_mhz": 145.900, "up_mhz": 437.500, "mode": "FM Tone 141.3Hz"},
+    {"name": "LILACSAT-2", "norad": 40908, "down_mhz": 437.200, "up_mhz": 144.350, "mode": "FM / Telemetry"},
+    {"name": "AO-7", "norad": 7530, "down_mhz": 145.950, "up_mhz": 432.150, "mode": "Linear SSB/CW"},
+    {"name": "FO-29", "norad": 24278, "down_mhz": 435.850, "up_mhz": 145.950, "mode": "Linear SSB/CW"},
+    {"name": "METEOR M2-3", "norad": 57166, "down_mhz": 137.900, "up_mhz": 0.0, "mode": "LRPT Weather"},
+    {"name": "METEOR M2-4", "norad": 59051, "down_mhz": 137.900, "up_mhz": 0.0, "mode": "LRPT Weather"},
+    {"name": "HUBBLE (HST)", "norad": 20580, "down_mhz": 0.0, "up_mhz": 0.0, "mode": "Visual Only"},
 ]
 
-tle_cache = {}
-satrec_cache = {}
-wx_cache = {"kp": "--", "sfi": "--", "clouds": "--", "temp": "--"}
-state_lock = threading.Lock()
+TLE_SOURCES = [
+    "https://www.amsat.org/tle/current/nasabare.txt",
+    "https://celestrak.org/NORAD/elements/gp.php?GROUP=amateur&FORMAT=tle",
+    "https://celestrak.org/NORAD/elements/gp.php?GROUP=stations&FORMAT=tle",
+    "https://celestrak.org/NORAD/elements/gp.php?GROUP=weather&FORMAT=tle",
+    "https://celestrak.org/NORAD/elements/gp.php?GROUP=visual&FORMAT=tle",
+]
+
+HEADERS = {
+    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) HamSatNative/1.1"
+}
+
+
+def http_get_text(url, timeout=10):
+    req = urllib.request.Request(url, headers=HEADERS)
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            return resp.read().decode("utf-8", errors="ignore")
+    except Exception:
+        ctx = ssl._create_unverified_context()
+        with urllib.request.urlopen(req, timeout=timeout, context=ctx) as resp:
+            return resp.read().decode("utf-8", errors="ignore")
 
 
 def border_all(width, color):
@@ -73,9 +87,9 @@ def border_all(width, color):
 
 
 def border_bottom(width, color):
-    if hasattr(ft, "Border") and hasattr(ft.Border, "only"):
-        return ft.Border.only(bottom=ft.BorderSide(width, color))
-    return ft.border.only(bottom=ft.BorderSide(width, color))
+    if hasattr(ft, "Border") and hasattr(ft, "BorderSide"):
+        return ft.Border(bottom=ft.BorderSide(width, color))
+    return ft.border.only(bottom=ft.border.BorderSide(width, color))
 
 
 def pad_sym(horizontal=0, vertical=0):
@@ -84,877 +98,897 @@ def pad_sym(horizontal=0, vertical=0):
     return ft.padding.symmetric(horizontal=horizontal, vertical=vertical)
 
 
-def load_station():
-    if os.path.exists(STATION_FILE):
-        try:
-            with open(STATION_FILE, "r", encoding="utf-8") as f:
-                data = json.load(f)
-                merged = DEFAULT_STATION.copy()
-                merged.update(data)
-                return merged
-        except Exception:
-            pass
-    return DEFAULT_STATION.copy()
+def pad_only(left=0, top=0, right=0, bottom=0):
+    if hasattr(ft, "Padding") and hasattr(ft.Padding, "only"):
+        return ft.Padding.only(left=left, top=top, right=right, bottom=bottom)
+    return ft.padding.only(left=left, top=top, right=right, bottom=bottom)
 
 
-def save_station(data):
-    try:
-        with open(STATION_FILE, "w", encoding="utf-8") as f:
-            json.dump(data, f, indent=2)
-    except Exception:
-        pass
-
-
-station = load_station()
-
-
-def latlon_to_grid(lat, lon):
-    lon += 180.0
-    lat += 90.0
-    f1 = chr(ord('A') + int(lon // 20))
-    f2 = chr(ord('A') + int(lat // 10))
-    s1 = str(int((lon % 20) // 2))
-    s2 = str(int(lat % 10))
-    sub1 = chr(ord('a') + int((lon - int(lon // 2) * 2) * 12))
-    sub2 = chr(ord('a') + int((lat - int(lat)) * 24))
-    return f"{f1}{f2}{s1}{s2}{sub1}{sub2}"
-
-
-def fetch_url_text(url, timeout=10):
-    req = urllib.request.Request(
-        url,
-        headers={
-            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) HamSatNative/1.0",
-            "Accept": "application/json, text/xml, text/plain, */*"
-        }
-    )
-    try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
-            return resp.read().decode("utf-8", errors="ignore")
-    except ssl.SSLError:
-        ctx = ssl.create_default_context()
-        ctx.check_hostname = False
-        ctx.verify_mode = ssl.CERT_NONE
-        with urllib.request.urlopen(req, timeout=timeout, context=ctx) as resp:
-            return resp.read().decode("utf-8", errors="ignore")
-
-
-def parse_tle_block(text):
-    lines = [l.strip() for l in text.splitlines() if l.strip()]
-    parsed = {}
-    i = 0
-    while i < len(lines) - 1:
-        if lines[i].startswith("1 ") and lines[i+1].startswith("2 "):
-            l1, l2 = lines[i], lines[i+1]
-            try:
-                norad = int(l1[2:7].strip())
-                parsed[norad] = (l1, l2)
-            except ValueError:
-                pass
-            i += 2
-        else:
-            i += 1
-    return parsed
-
-
-def update_tles():
-    sources = [
-        "https://www.amsat.org/tle/current/nasabare.txt",
-        "https://celestrak.org/NORAD/elements/gp.php?GROUP=amateur&FORMAT=tle",
-        "https://celestrak.org/NORAD/elements/gp.php?GROUP=weather&FORMAT=tle",
-        "https://celestrak.org/NORAD/elements/gp.php?CATNR=20580&FORMAT=tle"
-    ]
-    new_tles = {}
-    for url in sources:
-        try:
-            txt = fetch_url_text(url, timeout=10)
-            new_tles.update(parse_tle_block(txt))
-        except Exception:
-            pass
-
-    if new_tles:
-        with state_lock:
-            for norad, (l1, l2) in new_tles.items():
-                tle_cache[str(norad)] = [l1, l2]
-                try:
-                    satrec_cache[norad] = Satrec.twoline2rv(l1, l2)
-                except Exception:
-                    pass
-        try:
-            with open(TLE_FILE, "w", encoding="utf-8") as f:
-                json.dump({"updated": time.time(), "tles": tle_cache}, f)
-        except Exception:
-            pass
-    return len(new_tles)
-
-
-def load_cached_tles():
-    if os.path.exists(TLE_FILE):
-        try:
-            with open(TLE_FILE, "r", encoding="utf-8") as f:
-                data = json.load(f)
-                tles = data.get("tles", {})
-                with state_lock:
-                    for k, (l1, l2) in tles.items():
-                        tle_cache[k] = [l1, l2]
-                        try:
-                            satrec_cache[int(k)] = Satrec.twoline2rv(l1, l2)
-                        except Exception:
-                            pass
-        except Exception:
-            pass
-
-
-def update_weather():
-    kp_val = wx_cache["kp"]
-    sfi_val = wx_cache["sfi"]
-    cloud_val = wx_cache["clouds"]
-    temp_val = wx_cache["temp"]
-
-    try:
-        kp_json = json.loads(fetch_url_text("https://services.swpc.noaa.gov/products/noaa-planetary-k-index.json", 10))
-        if isinstance(kp_json, list) and len(kp_json) > 1:
-            last = kp_json[-1]
-            if isinstance(last, dict):
-                raw_kp = last.get("Kp") or last.get("kp") or last.get("kp_index")
-                if raw_kp is not None:
-                    kp_val = f"{float(raw_kp):.1f}".rstrip("0").rstrip(".")
-            elif isinstance(last, list) and len(last) > 1:
-                kp_val = f"{float(last[1]):.1f}".rstrip("0").rstrip(".")
-    except Exception:
-        pass
-
-    try:
-        sfi_json = json.loads(fetch_url_text("https://services.swpc.noaa.gov/products/summary/10cm-flux.json", 10))
-        if isinstance(sfi_json, dict):
-            for k, v in sfi_json.items():
-                if k.lower() in ("flux", "f107", "sfi", "solar_flux") and v not in (None, ""):
-                    sfi_val = str(v).strip()
-                    break
-    except Exception:
-        pass
-
-    if sfi_val == "--":
-        try:
-            flux30 = json.loads(fetch_url_text("https://services.swpc.noaa.gov/products/10cm-flux-30-day.json", 10))
-            if isinstance(flux30, list) and len(flux30) > 1:
-                last = flux30[-1]
-                if isinstance(last, dict):
-                    for k, v in last.items():
-                        if k.lower() in ("flux", "f107", "sfi") and v not in (None, ""):
-                            sfi_val = str(v).strip()
-                            break
-                elif isinstance(last, list) and len(last) > 1:
-                    sfi_val = str(last[1]).strip()
-        except Exception:
-            pass
-
-    if sfi_val == "--":
-        try:
-            dsd_txt = fetch_url_text("https://services.swpc.noaa.gov/text/daily-solar-indices.txt", 10)
-            for line in reversed(dsd_txt.splitlines()):
-                line = line.strip()
-                if line and line[0].isdigit():
-                    parts = line.split()
-                    if len(parts) >= 4 and parts[3].isdigit():
-                        sfi_val = parts[3]
-                        break
-        except Exception:
-            pass
-
-    if kp_val == "--" or sfi_val == "--":
-        for h_url in ("http://www.hamqsl.com/solarxml.php", "https://www.hamqsl.com/solarxml.php"):
-            try:
-                xml_txt = fetch_url_text(h_url, 10)
-                if kp_val == "--":
-                    m_kp = re.search(r"<kindex>\s*([^<]+)\s*</kindex>", xml_txt, re.IGNORECASE)
-                    if m_kp and m_kp.group(1).strip():
-                        kp_val = m_kp.group(1).strip()
-                if sfi_val == "--":
-                    m_sf = re.search(r"<solarflux>\s*([^<]+)\s*</solarflux>", xml_txt, re.IGNORECASE)
-                    if m_sf and m_sf.group(1).strip():
-                        sfi_val = m_sf.group(1).strip()
-                if kp_val != "--" and sfi_val != "--":
-                    break
-            except Exception:
-                pass
-
-    try:
-        lat, lon = station["lat"], station["lon"]
-        w_url = f"https://api.open-meteo.com/v1/forecast?latitude={lat}&longitude={lon}&current=temperature_2m,cloud_cover&temperature_unit=fahrenheit"
-        w_json = json.loads(fetch_url_text(w_url, 10))
-        curr = w_json.get("current", {})
-        if "cloud_cover" in curr:
-            cloud_val = f"{curr['cloud_cover']}%"
-        if "temperature_2m" in curr:
-            temp_val = f"{round(curr['temperature_2m'])}°F"
-    except Exception:
-        pass
-
-    with state_lock:
-        wx_cache["kp"] = kp_val
-        wx_cache["sfi"] = sfi_val
-        wx_cache["clouds"] = cloud_val
-        wx_cache["temp"] = temp_val
-
-
-def compute_az_el_range(sat, dt_utc, obs_lat, obs_lon, obs_alt_m):
-    jd, fr = jday(dt_utc.year, dt_utc.month, dt_utc.day, dt_utc.hour, dt_utc.minute, dt_utc.second + dt_utc.microsecond / 1e6)
-    e, r, v = sat.sgp4(jd, fr)
-    if e != 0:
-        return None
-
-    d = (jd - 2451545.0) + fr
-    gmst = (280.46061837 + 360.98564736629 * d) % 360.0
-    theta = math.radians(gmst)
-    cos_t, sin_t = math.cos(theta), math.sin(theta)
-
-    x_ecf = cos_t * r[0] + sin_t * r[1]
-    y_ecf = -sin_t * r[0] + cos_t * r[1]
-    z_ecf = r[2]
-
-    vx_ecf = cos_t * v[0] + sin_t * v[1] + 7.292115e-5 * y_ecf
-    vy_ecf = -sin_t * v[0] + cos_t * v[1] - 7.292115e-5 * x_ecf
-    vz_ecf = v[2]
-
-    a = 6378.137
-    f = 1.0 / 298.257223563
-    e2 = f * (2.0 - f)
-    lat_r = math.radians(obs_lat)
-    lon_r = math.radians(obs_lon)
-    sin_lat, cos_lat = math.sin(lat_r), math.cos(lat_r)
-    sin_lon, cos_lon = math.sin(lon_r), math.cos(lon_r)
-    N = a / math.sqrt(1.0 - e2 * sin_lat * sin_lat)
-    alt_km = obs_alt_m / 1000.0
-
-    ox = (N + alt_km) * cos_lat * cos_lon
-    oy = (N + alt_km) * cos_lat * sin_lon
-    oz = (N * (1.0 - e2) + alt_km) * sin_lat
-
-    dx, dy, dz = x_ecf - ox, y_ecf - oy, z_ecf - oz
-
-    south = sin_lat * cos_lon * dx + sin_lat * sin_lon * dy - cos_lat * dz
-    east  = -sin_lon * dx + cos_lon * dy
-    up    = cos_lat * cos_lon * dx + cos_lat * sin_lon * dy + sin_lat * dz
-
-    rng = math.sqrt(south*south + east*east + up*up)
-    el = math.degrees(math.asin(max(-1.0, min(1.0, up / rng))))
-    az = (math.degrees(math.atan2(east, -south)) + 360.0) % 360.0
-
-    rr = (dx * vx_ecf + dy * vy_ecf + dz * vz_ecf) / rng
-    return az, el, rng, rr
-
-
-def predict_next_pass(sat, now_ts, obs_lat, obs_lon, obs_alt_m, min_el):
-    step = 20
-    in_pass = False
-    aos_ts = None
-    max_el = -90.0
-    track = []
-
-    for offset in range(0, 86400, step):
-        t = now_ts + offset
-        dt = datetime.fromtimestamp(t, tz=timezone.utc)
-        res = compute_az_el_range(sat, dt, obs_lat, obs_lon, obs_alt_m)
-        if not res:
-            continue
-        az, el, rng, rr = res
-        if el > 0:
-            if not in_pass:
-                in_pass = True
-                aos_ts = t
-                max_el = el
-                track = [[round(az, 1), round(el, 1)]]
-            else:
-                if el > max_el:
-                    max_el = el
-                if offset % 40 == 0:
-                    track.append([round(az, 1), round(el, 1)])
-        else:
-            if in_pass:
-                if max_el >= min_el:
-                    return {
-                        "aos": aos_ts,
-                        "los": t,
-                        "max_el": round(max_el, 1),
-                        "track": track
-                    }
-                in_pass = False
-                aos_ts = None
-                max_el = -90.0
-                track = []
-    return None
-
-
-def compute_all_satellites():
-    now_ts = time.time()
-    dt_now = datetime.fromtimestamp(now_ts, tz=timezone.utc)
-    obs_lat = station["lat"]
-    obs_lon = station["lon"]
-    obs_alt = station["alt_m"]
-    min_el = station["min_el"]
-    c_kms = 299792.458
-
-    results = []
-    with state_lock:
-        for s in SATELLITES:
-            norad = s["norad"]
-            sat = satrec_cache.get(norad)
-            if not sat:
-                continue
-            pos = compute_az_el_range(sat, dt_now, obs_lat, obs_lon, obs_alt)
-            if not pos:
-                continue
-            az, el, rng, rr = pos
-
-            dn_base = s["dn"]
-            up_base = s["up"]
-            dn_dop = round(dn_base * (1.0 - rr / c_kms), 4) if dn_base > 0 else 0.0
-            up_dop = round(up_base * (1.0 + rr / c_kms), 4) if up_base > 0 else 0.0
-
-            nxt = predict_next_pass(sat, now_ts, obs_lat, obs_lon, obs_alt, min_el)
-            results.append({
-                "name": s["name"],
-                "norad": norad,
-                "cat": s["cat"],
-                "mode": s["mode"],
-                "tone": s["tone"],
-                "az": round(az, 1),
-                "el": round(el, 1),
-                "range_km": round(rng),
-                "dn_base": dn_base,
-                "up_base": up_base,
-                "dn_dop": dn_dop,
-                "up_dop": up_dop,
-                "active": el > 0,
-                "next_pass": nxt
-            })
-
-    results.sort(key=lambda x: (
-        0 if x["active"] else 1,
-        -x["el"] if x["active"] else (x["next_pass"]["aos"] if x["next_pass"] else 9999999999)
-    ))
-    return now_ts, results
-
-
-def fmt_countdown(sec):
-    if sec <= 0:
-        return "NOW"
-    h = int(sec // 3600)
-    m = int((sec % 3600) // 60)
-    s = int(sec % 60)
-    if h > 0:
-        return f"{h}h {m}m"
-    return f"{m:02d}:{s:02d}"
-
-
-def make_btn(label, on_click, primary=False):
-    if hasattr(ft, "Button"):
-        return ft.Button(
-            content=label,
-            on_click=on_click,
-            bgcolor="#0284c7" if primary else "#1e293b",
-            color="#ffffff" if primary else "#e2e8f0",
-        )
-    return ft.ElevatedButton(
-        text=label,
-        on_click=on_click,
-        bgcolor="#0284c7" if primary else "#1e293b",
-        color="#ffffff" if primary else "#e2e8f0",
-    )
-
-
-def show_dialog(page, dlg):
+def open_dialog_compat(page, dlg):
     if hasattr(page, "show_dialog"):
         page.show_dialog(dlg)
-    elif hasattr(page, "open"):
-        page.open(dlg)
     else:
         page.dialog = dlg
         dlg.open = True
         page.update()
 
 
-def close_dialog(page, dlg):
+def close_dialog_compat(page, dlg=None):
     if hasattr(page, "pop_dialog"):
         page.pop_dialog()
-    elif hasattr(page, "close"):
-        page.close(dlg)
-    else:
+    elif dlg is not None:
         dlg.open = False
         page.update()
 
 
-def show_snack(page, msg):
-    sb = ft.SnackBar(content=ft.Text(msg))
-    if hasattr(page, "show_dialog"):
-        page.show_dialog(sb)
-    elif hasattr(page, "open"):
-        page.open(sb)
-    else:
-        page.snack_bar = sb
-        sb.open = True
-        page.update()
+def latlon_to_grid(lat, lon):
+    lon_adj = lon + 180.0
+    lat_adj = lat + 90.0
+    f1 = chr(ord("A") + int(lon_adj // 20))
+    f2 = chr(ord("A") + int(lat_adj // 10))
+    s1 = str(int((lon_adj % 20) // 2))
+    s2 = str(int((lat_adj % 10) // 1))
+    sub1 = chr(ord("a") + int(((lon_adj % 2) / 2.0) * 24))
+    sub2 = chr(ord("a") + int(((lat_adj % 1) / 1.0) * 24))
+    return f"{f1}{f2}{s1}{s2}{sub1}{sub2}"
+
+
+def load_station():
+    if os.path.exists(STATION_FILE):
+        try:
+            with open(STATION_FILE, "r", encoding="utf-8") as f:
+                data = json.load(f)
+                merged = dict(DEFAULT_STATION)
+                merged.update(data)
+                return merged
+        except Exception:
+            pass
+    return dict(DEFAULT_STATION)
+
+
+def save_station(st):
+    with open(STATION_FILE, "w", encoding="utf-8") as f:
+        json.dump(st, f, indent=2)
+
+
+def parse_tle_text(raw, tle_map):
+    lines = [ln.strip() for ln in raw.splitlines() if ln.strip()]
+    i = 0
+    while i < len(lines) - 1:
+        if lines[i].startswith("1 ") and lines[i + 1].startswith("2 "):
+            l1, l2 = lines[i], lines[i + 1]
+            try:
+                norad = int(l1[2:7].strip())
+                tle_map[str(norad)] = {"l1": l1, "l2": l2}
+            except ValueError:
+                pass
+            i += 2
+        elif i < len(lines) - 2 and lines[i + 1].startswith("1 ") and lines[i + 2].startswith("2 "):
+            l1, l2 = lines[i + 1], lines[i + 2]
+            try:
+                norad = int(l1[2:7].strip())
+                tle_map[str(norad)] = {"l1": l1, "l2": l2}
+            except ValueError:
+                pass
+            i += 3
+        else:
+            i += 1
+
+
+def fetch_tles(force=False):
+    if not force and os.path.exists(TLE_CACHE_FILE):
+        try:
+            with open(TLE_CACHE_FILE, "r", encoding="utf-8") as f:
+                cached = json.load(f)
+                if time.time() - cached.get("ts", 0) < 21600 and cached.get("tles"):
+                    return cached["tles"]
+        except Exception:
+            pass
+
+    tle_map = {}
+    for url in TLE_SOURCES:
+        try:
+            raw = http_get_text(url, timeout=8)
+            parse_tle_text(raw, tle_map)
+        except Exception:
+            continue
+
+    if tle_map:
+        try:
+            with open(TLE_CACHE_FILE, "w", encoding="utf-8") as f:
+                json.dump({"ts": time.time(), "tles": tle_map}, f)
+        except Exception:
+            pass
+        return tle_map
+
+    if os.path.exists(TLE_CACHE_FILE):
+        try:
+            with open(TLE_CACHE_FILE, "r", encoding="utf-8") as f:
+                return json.load(f).get("tles", {})
+        except Exception:
+            pass
+    return {}
+
+
+def observer_ecf(lat_deg, lon_deg, alt_m):
+    a = 6378.137
+    f = 1.0 / 298.257223563
+    e2 = f * (2.0 - f)
+    lat = math.radians(lat_deg)
+    lon = math.radians(lon_deg)
+    alt_km = alt_m / 1000.0
+    sin_lat = math.sin(lat)
+    cos_lat = math.cos(lat)
+    n = a / math.sqrt(1.0 - e2 * sin_lat * sin_lat)
+    x = (n + alt_km) * cos_lat * math.cos(lon)
+    y = (n + alt_km) * cos_lat * math.sin(lon)
+    z = (n * (1.0 - e2) + alt_km) * sin_lat
+    return x, y, z
+
+
+def gmst_rad(jd_ut1):
+    tut1 = (jd_ut1 - 2451545.0) / 36525.0
+    gmst_sec = (
+        67310.54841
+        + (876600.0 * 3600.0 + 8640184.812866) * tut1
+        + 0.093104 * tut1 * tut1
+        - 6.2e-6 * tut1 * tut1 * tut1
+    )
+    return math.radians((gmst_sec / 240.0) % 360.0)
+
+
+def compute_look_angles(satrec, dt_utc, lat_deg, lon_deg, alt_m):
+    jd, fr = jday(
+        dt_utc.year, dt_utc.month, dt_utc.day,
+        dt_utc.hour, dt_utc.minute, dt_utc.second + dt_utc.microsecond / 1e6,
+    )
+    err, r_teme, v_teme = satrec.sgp4(jd, fr)
+    if err != 0:
+        return None
+
+    theta = gmst_rad(jd + fr)
+    cos_t = math.cos(theta)
+    sin_t = math.sin(theta)
+    omega_e = 7.2921151467e-5
+
+    rx = cos_t * r_teme[0] + sin_t * r_teme[1]
+    ry = -sin_t * r_teme[0] + cos_t * r_teme[1]
+    rz = r_teme[2]
+
+    vx = cos_t * v_teme[0] + sin_t * v_teme[1] + omega_e * ry
+    vy = -sin_t * v_teme[0] + cos_t * v_teme[1] - omega_e * rx
+    vz = v_teme[2]
+
+    ox, oy, oz = observer_ecf(lat_deg, lon_deg, alt_m)
+    dx, dy, dz = rx - ox, ry - oy, rz - oz
+
+    lat = math.radians(lat_deg)
+    lon = math.radians(lon_deg)
+    sin_lat, cos_lat = math.sin(lat), math.cos(lat)
+    sin_lon, cos_lon = math.sin(lon), math.cos(lon)
+
+    south = sin_lat * cos_lon * dx + sin_lat * sin_lon * dy - cos_lat * dz
+    east = -sin_lon * dx + cos_lon * dy
+    up = cos_lat * cos_lon * dx + cos_lat * sin_lon * dy + sin_lat * dz
+
+    rng = math.sqrt(south * south + east * east + up * up)
+    if rng == 0:
+        return None
+    el = math.degrees(math.asin(max(-1.0, min(1.0, up / rng))))
+    az = (math.degrees(math.atan2(east, -south)) + 360.0) % 360.0
+
+    los_x, los_y, los_z = dx / rng, dy / rng, dz / rng
+    range_rate = vx * los_x + vy * los_y + vz * los_z
+
+    return {"az": az, "el": el, "range_km": rng, "range_rate_kms": range_rate}
+
+
+def doppler_freqs(down_mhz, up_mhz, range_rate_kms):
+    c_kms = 299792.458
+    factor = range_rate_kms / c_kms
+    rx = down_mhz * (1.0 - factor) if down_mhz > 0 else 0.0
+    tx = up_mhz * (1.0 + factor) if up_mhz > 0 else 0.0
+    return rx, tx
+
+
+def predict_next_pass(satrec, start_utc, lat_deg, lon_deg, alt_m, min_el=10.0):
+    step = timedelta(seconds=30)
+    end_utc = start_utc + timedelta(hours=18)
+    t = start_utc
+    in_pass = False
+    aos = None
+    max_el = -90.0
+    aos_az = 0.0
+    los_az = 0.0
+    track = []
+
+    while t <= end_utc:
+        look = compute_look_angles(satrec, t, lat_deg, lon_deg, alt_m)
+        if look:
+            el = look["el"]
+            if el >= 0:
+                if not in_pass:
+                    in_pass = True
+                    aos = t
+                    aos_az = look["az"]
+                    max_el = el
+                    track = []
+                if el > max_el:
+                    max_el = el
+                los_az = look["az"]
+                if len(track) < 120:
+                    track.append([round(look["az"], 1), round(el, 1)])
+            else:
+                if in_pass:
+                    if max_el >= min_el:
+                        return {
+                            "aos": aos,
+                            "los": t,
+                            "max_el": round(max_el, 1),
+                            "aos_az": round(aos_az, 0),
+                            "los_az": round(los_az, 0),
+                            "track": track,
+                        }
+                    in_pass = False
+                    aos = None
+                    max_el = -90.0
+                    track = []
+        t += step
+    return None
 
 
 def main(page: ft.Page):
     page.title = "HamSat Native"
+    page.bgcolor = "#0b1220"
     page.theme_mode = ft.ThemeMode.DARK
-    page.bgcolor = "#0b101b"
     page.padding = 0
-    page.window.width = 430
-    page.window.height = 860
+    page.scroll = ft.ScrollMode.AUTO
 
-    app_state = {
+    # Configure edge-to-edge / safe-area status bar clearance on Android & iOS
+    try:
+        if hasattr(page, "window") and hasattr(page.window, "title_bar_hidden"):
+            page.window.title_bar_hidden = False
+    except Exception:
+        pass
+
+    state = {
+        "station": load_station(),
+        "tles": {},
+        "satrecs": {},
+        "passes": {},
         "selected": "ISS (ZARYA)",
-        "filter": "ALL",
-        "running": True
+        "weather": {"kp": "--", "sfi": "--", "sky": "--", "temp": "--"},
+        "last_tle_sync": 0,
+        "last_wx_sync": 0,
     }
 
-    # Header Controls
-    hdr_call = ft.Text(f"HAMSAT // {station['callsign']}", size=16, weight=ft.FontWeight.BOLD, color="#38bdf8")
-    hdr_qth = ft.Text(
-        f"Grid: {latlon_to_grid(station['lat'], station['lon'])} ({station['lat']:.2f}, {station['lon']:.2f})",
-        size=11, color="#94a3b8"
-    )
+    geolocator = None
+    if HAS_GEOLOCATOR:
+        try:
+            geolocator = ftg.Geolocator(
+                configuration=ftg.GeolocatorConfiguration(
+                    accuracy=ftg.GeolocatorPositionAccuracy.HIGH
+                )
+            )
+            if hasattr(page, "overlay"):
+                page.overlay.append(geolocator)
+            elif hasattr(page, "services"):
+                page.services.append(geolocator)
+        except Exception:
+            geolocator = None
 
-    def apply_new_qth(lat, lon, alt=230.0, source_label="GPS"):
-        station["lat"] = round(float(lat), 5)
-        station["lon"] = round(float(lon), 5)
-        station["alt_m"] = float(alt or 230.0)
-        save_station(station)
-        grid = latlon_to_grid(station["lat"], station["lon"])
-        hdr_qth.value = f"Grid: {grid} ({station['lat']:.2f}, {station['lon']:.2f})"
-        threading.Thread(target=update_weather, daemon=True).start()
-        show_snack(page, f"{source_label} Updated: Grid {grid} ({station['lat']:.3f}, {station['lon']:.3f})")
+    def show_snack(msg, bg="#1e3a8a"):
+        sb = ft.SnackBar(content=ft.Text(msg, color="#ffffff"), bgcolor=bg)
+        if hasattr(page, "show_dialog"):
+            page.show_dialog(sb)
+        else:
+            page.snack_bar = sb
+            sb.open = True
+            page.update()
+
+    # Header controls
+    station_sub = ft.Text("", size=11, color="#94a3b8")
+    wx_kp = ft.Text("Kp: --", size=11, weight=ft.FontWeight.BOLD, color="#38bdf8")
+    wx_sfi = ft.Text("SFI: --", size=11, weight=ft.FontWeight.BOLD, color="#38bdf8")
+    wx_sky = ft.Text("Sky: --", size=11, weight=ft.FontWeight.BOLD, color="#38bdf8")
+    wx_temp = ft.Text("Temp: --", size=11, weight=ft.FontWeight.BOLD, color="#38bdf8")
+
+    # Selected sat controls
+    sel_title = ft.Text("ISS (ZARYA)", size=16, weight=ft.FontWeight.BOLD, color="#f8fafc")
+    sel_mode = ft.Text("FM Voice / APRS", size=11, color="#94a3b8")
+    sel_status = ft.Text("BELOW HORIZON", size=11, weight=ft.FontWeight.BOLD, color="#94a3b8")
+    val_az_el = ft.Text("-- / --", size=13, weight=ft.FontWeight.BOLD, color="#f8fafc")
+    val_next = ft.Text("--", size=13, weight=ft.FontWeight.BOLD, color="#f8fafc")
+    val_rx = ft.Text("---.---", size=13, weight=ft.FontWeight.BOLD, color="#34d399")
+    val_tx = ft.Text("---.---", size=13, weight=ft.FontWeight.BOLD, color="#fbbf24")
+    val_sub = ft.Text("Next AOS: --", size=11, color="#94a3b8")
+
+    # Radar canvas
+    radar_size = 250
+    radar_canvas = cv.Canvas(width=radar_size, height=radar_size, shapes=[])
+
+    # Satellite list container
+    sat_list_col = ft.Column(spacing=6)
+
+    def refresh_station_label():
+        st = state["station"]
+        grid = latlon_to_grid(st["lat"], st["lon"])
+        station_sub.value = f"{st['callsign']} | {grid} ({st['lat']:.3f}, {st['lon']:.3f})"
+
+    refresh_station_label()
+
+    def build_radar_shapes(track, cur_az, cur_el):
+        cx = radar_size / 2.0
+        cy = radar_size / 2.0
+        r_max = (radar_size / 2.0) - 22.0
+        shapes = [
+            cv.Circle(cx, cy, r_max, paint=ft.Paint(color="#070d19", style=ft.PaintingStyle.FILL)),
+            cv.Circle(cx, cy, r_max, paint=ft.Paint(color="#334155", stroke_width=1.5, style=ft.PaintingStyle.STROKE)),
+            cv.Circle(cx, cy, r_max * 2.0 / 3.0, paint=ft.Paint(color="#1e293b", stroke_width=1, style=ft.PaintingStyle.STROKE)),
+            cv.Circle(cx, cy, r_max / 3.0, paint=ft.Paint(color="#1e293b", stroke_width=1, style=ft.PaintingStyle.STROKE)),
+            cv.Line(cx, cy - r_max, cx, cy + r_max, paint=ft.Paint(color="#1e293b", stroke_width=1)),
+            cv.Line(cx - r_max, cy, cx + r_max, cy, paint=ft.Paint(color="#1e293b", stroke_width=1)),
+            cv.Text(cx - 5, 4, "N", style=ft.TextStyle(color="#94a3b8", size=11, weight=ft.FontWeight.BOLD)),
+            cv.Text(cx - 4, radar_size - 17, "S", style=ft.TextStyle(color="#94a3b8", size=11, weight=ft.FontWeight.BOLD)),
+            cv.Text(radar_size - 14, cy - 7, "E", style=ft.TextStyle(color="#94a3b8", size=11, weight=ft.FontWeight.BOLD)),
+            cv.Text(4, cy - 7, "W", style=ft.TextStyle(color="#94a3b8", size=11, weight=ft.FontWeight.BOLD)),
+        ]
+
+        if track and len(track) > 1:
+            pts = []
+            for az, el in track:
+                rad = math.radians(az)
+                rr = ((90.0 - max(0.0, el)) / 90.0) * r_max
+                pts.append(ft.Offset(cx + rr * math.sin(rad), cy - rr * math.cos(rad)))
+            for idx in range(len(pts) - 1):
+                shapes.append(
+                    cv.Line(
+                        pts[idx].x, pts[idx].y,
+                        pts[idx + 1].x, pts[idx + 1].y,
+                        paint=ft.Paint(color="#38bdf8", stroke_width=2.5),
+                    )
+                )
+            shapes.append(cv.Circle(pts[0].x, pts[0].y, 4, paint=ft.Paint(color="#34d399", style=ft.PaintingStyle.FILL)))
+            shapes.append(cv.Circle(pts[-1].x, pts[-1].y, 4, paint=ft.Paint(color="#f87171", style=ft.PaintingStyle.FILL)))
+
+        if cur_el is not None and cur_el >= 0:
+            rad = math.radians(cur_az)
+            rr = ((90.0 - cur_el) / 90.0) * r_max
+            sx = cx + rr * math.sin(rad)
+            sy = cy - rr * math.cos(rad)
+            shapes.append(cv.Circle(sx, sy, 8, paint=ft.Paint(color="#33fbbf24", style=ft.PaintingStyle.FILL)))
+            shapes.append(cv.Circle(sx, sy, 5, paint=ft.Paint(color="#fbbf24", style=ft.PaintingStyle.FILL)))
+
+        return shapes
+
+    radar_canvas.shapes = build_radar_shapes([], None, None)
+
+    def fetch_noaa_kp():
+        try:
+            raw = http_get_text("https://services.swpc.noaa.gov/products/noaa-planetary-k-index.json", timeout=8)
+            data = json.loads(raw)
+            if isinstance(data, list) and len(data) >= 2:
+                last = data[-1]
+                if isinstance(last, dict):
+                    for k in ("Kp", "kp", "estimated_kp", "kp_index"):
+                        if k in last and last[k] is not None:
+                            return f"{float(last[k]):.1f}"
+                elif isinstance(last, (list, tuple)) and len(last) >= 2:
+                    return f"{float(last[1]):.1f}"
+        except Exception:
+            pass
+        return None
+
+    def fetch_noaa_sfi():
+        try:
+            raw = http_get_text("https://services.swpc.noaa.gov/products/summary/10cm-flux.json", timeout=8)
+            data = json.loads(raw)
+            if isinstance(data, dict):
+                for k, v in data.items():
+                    if k.lower() in ("flux", "f107", "sfi", "solar_flux") and v is not None:
+                        return str(int(round(float(v))))
+            elif isinstance(data, list) and data:
+                last = data[-1]
+                if isinstance(last, dict):
+                    for k, v in last.items():
+                        if k.lower() in ("flux", "f107", "sfi", "solar_flux") and v is not None:
+                            return str(int(round(float(v))))
+        except Exception:
+            pass
+
+        try:
+            raw = http_get_text("https://services.swpc.noaa.gov/products/10cm-flux-30-day.json", timeout=8)
+            data = json.loads(raw)
+            if isinstance(data, list) and len(data) >= 2:
+                last = data[-1]
+                if isinstance(last, dict):
+                    for k, v in last.items():
+                        if k.lower() in ("flux", "f107", "sfi") and v is not None:
+                            return str(int(round(float(v))))
+                elif isinstance(last, (list, tuple)) and len(last) >= 2:
+                    return str(int(round(float(last[1]))))
+        except Exception:
+            pass
+
+        try:
+            raw = http_get_text("https://services.swpc.noaa.gov/text/daily-solar-indices.txt", timeout=8)
+            for line in reversed(raw.splitlines()):
+                line = line.strip()
+                if not line or line.startswith("#") or line.startswith(":"):
+                    continue
+                parts = line.split()
+                if len(parts) >= 4 and parts[0].isdigit() and parts[3].isdigit():
+                    return parts[3]
+        except Exception:
+            pass
+        return None
+
+    def fetch_hamqsl_backup():
+        for url in ("https://www.hamqsl.com/solarxml.php", "http://www.hamqsl.com/solarxml.php"):
+            try:
+                xml = http_get_text(url, timeout=8)
+                kp_m = re.search(r"<kindex>\s*([^<]+?)\s*</kindex>", xml, re.IGNORECASE)
+                sfi_m = re.search(r"<solarflux>\s*([^<]+?)\s*</solarflux>", xml, re.IGNORECASE)
+                kp_v = f"{float(kp_m.group(1)):.1f}" if kp_m else None
+                sfi_v = str(int(round(float(sfi_m.group(1))))) if sfi_m else None
+                if kp_v or sfi_v:
+                    return kp_v, sfi_v
+            except Exception:
+                continue
+        return None, None
+
+    def update_weather():
+        kp_val = fetch_noaa_kp()
+        sfi_val = fetch_noaa_sfi()
+        if kp_val is None or sfi_val is None:
+            hq_kp, hq_sfi = fetch_hamqsl_backup()
+            if kp_val is None and hq_kp:
+                kp_val = hq_kp
+            if sfi_val is None and hq_sfi:
+                sfi_val = hq_sfi
+        if kp_val:
+            state["weather"]["kp"] = kp_val
+        if sfi_val:
+            state["weather"]["sfi"] = sfi_val
+
+        try:
+            st = state["station"]
+            url = (
+                f"https://api.open-meteo.com/v1/forecast?latitude={st['lat']}&longitude={st['lon']}"
+                "&current=temperature_2m,cloud_cover&temperature_unit=fahrenheit"
+            )
+            raw = http_get_text(url, timeout=8)
+            cur = json.loads(raw).get("current", {})
+            if "cloud_cover" in cur:
+                state["weather"]["sky"] = f"{cur['cloud_cover']}%"
+            if "temperature_2m" in cur:
+                state["weather"]["temp"] = f"{round(cur['temperature_2m'])}F"
+        except Exception:
+            pass
+
+    def sync_data(force_tle=False):
+        tles = fetch_tles(force=force_tle)
+        if tles:
+            state["tles"] = tles
+            satrecs = {}
+            for sat in SATELLITES:
+                entry = tles.get(str(sat["norad"]))
+                if entry:
+                    try:
+                        satrecs[sat["name"]] = Satrec.twoline2rv(entry["l1"], entry["l2"])
+                    except Exception:
+                        pass
+            state["satrecs"] = satrecs
+
+        now_utc = datetime.now(timezone.utc)
+        st = state["station"]
+        passes = {}
+        for sat in SATELLITES:
+            sr = state["satrecs"].get(sat["name"])
+            if sr:
+                passes[sat["name"]] = predict_next_pass(sr, now_utc, st["lat"], st["lon"], st["alt"], st["min_el"])
+        state["passes"] = passes
+        update_weather()
+
+    def select_sat(name):
+        state["selected"] = name
+        refresh_ui()
+
+    def refresh_ui():
+        now_utc = datetime.now(timezone.utc)
+        now_local = datetime.now()
+        st = state["station"]
+
+        wx_kp.value = f"Kp: {state['weather']['kp']}"
+        wx_sfi.value = f"SFI: {state['weather']['sfi']}"
+        wx_sky.value = f"Sky: {state['weather']['sky']}"
+        wx_temp.value = f"Temp: {state['weather']['temp']}"
+
+        rows = []
+        selected_sat = next((s for s in SATELLITES if s["name"] == state["selected"]), SATELLITES[0])
+
+        for sat in SATELLITES:
+            sr = state["satrecs"].get(sat["name"])
+            look = compute_look_angles(sr, now_utc, st["lat"], st["lon"], st["alt"]) if sr else None
+            nxt = state["passes"].get(sat["name"])
+            active = look is not None and look["el"] >= 0
+
+            if active:
+                badge_txt = f"ACTIVE {look['el']:.0f}°"
+                badge_bg = "#065f46"
+                badge_fg = "#34d399"
+            elif nxt:
+                mins = max(0, int((nxt["aos"] - now_utc).total_seconds() // 60))
+                badge_txt = f"in {mins}m ({nxt['max_el']:.0f}°)"
+                badge_bg = "#1e293b"
+                badge_fg = "#94a3b8"
+            else:
+                badge_txt = "No pass"
+                badge_bg = "#1e293b"
+                badge_fg = "#64748b"
+
+            is_sel = sat["name"] == state["selected"]
+            card = ft.Container(
+                bgcolor="#162238" if is_sel else "#111a2e",
+                border=border_all(1.5, "#38bdf8" if is_sel else "#1e293b"),
+                border_radius=10,
+                padding=pad_sym(horizontal=12, vertical=10),
+                on_click=lambda e, n=sat["name"]: select_sat(n),
+                content=ft.Row(
+                    alignment=ft.MainAxisAlignment.SPACE_BETWEEN,
+                    controls=[
+                        ft.Column(
+                            spacing=2,
+                            controls=[
+                                ft.Text(sat["name"], size=13, weight=ft.FontWeight.BOLD, color="#f8fafc"),
+                                ft.Text(sat["mode"], size=11, color="#94a3b8"),
+                            ],
+                        ),
+                        ft.Container(
+                            bgcolor=badge_bg,
+                            border_radius=12,
+                            padding=pad_sym(horizontal=8, vertical=4),
+                            content=ft.Text(badge_txt, size=11, weight=ft.FontWeight.BOLD, color=badge_fg),
+                        ),
+                    ],
+                ),
+            )
+            rows.append(card)
+
+            if is_sel:
+                sel_title.value = sat["name"]
+                sel_mode.value = f"{sat['mode']} | NORAD {sat['norad']}"
+                if active and look:
+                    rx, tx = doppler_freqs(sat["down_mhz"], sat["up_mhz"], look["range_rate_kms"])
+                    sel_status.value = f"ACTIVE PASS • {look['range_km']:.0f} km"
+                    sel_status.color = "#34d399"
+                    val_az_el.value = f"{look['az']:.1f}° / {look['el']:.1f}°"
+                    val_next.value = "IN VIEW"
+                    val_rx.value = f"{rx:.3f} MHz" if rx > 0 else "Visual"
+                    val_tx.value = f"{tx:.3f} MHz" if tx > 0 else "Rx Only"
+                else:
+                    sel_status.value = "BELOW HORIZON"
+                    sel_status.color = "#94a3b8"
+                    val_az_el.value = f"{look['az']:.0f}° / {look['el']:.0f}°" if look else "-- / --"
+                    val_rx.value = f"{sat['down_mhz']:.3f} MHz" if sat["down_mhz"] > 0 else "Visual"
+                    val_tx.value = f"{sat['up_mhz']:.3f} MHz" if sat["up_mhz"] > 0 else "Rx Only"
+                    if nxt:
+                        mins = max(0, int((nxt["aos"] - now_utc).total_seconds() // 60))
+                        val_next.value = f"in {mins}m ({nxt['max_el']:.0f}°)"
+                    else:
+                        val_next.value = "None 18h"
+
+                if nxt:
+                    aos_loc = nxt["aos"].astimezone(now_local.tzinfo).strftime("%H:%M:%S")
+                    los_loc = nxt["los"].astimezone(now_local.tzinfo).strftime("%H:%M:%S")
+                    val_sub.value = f"AOS {aos_loc} ({nxt['aos_az']:.0f}°) → LOS {los_loc} ({nxt['los_az']:.0f}°)"
+                else:
+                    val_sub.value = "No pass above min elevation in next 18h"
+
+                track = nxt["track"] if nxt else []
+                cur_az = look["az"] if active and look else None
+                cur_el = look["el"] if active and look else None
+                radar_canvas.shapes = build_radar_shapes(track, cur_az, cur_el)
+
+        sat_list_col.controls = rows
         page.update()
 
-    # Initialize Native Geolocator Service (flet-geolocator)
-    geo_service = None
-    if HAS_FTG:
-        try:
-            geo_cls = getattr(ftg, "Geolocator", ftg)
-            geo_service = geo_cls()
-            if hasattr(page, "services") and isinstance(page.services, list):
-                page.services.append(geo_service)
-            elif hasattr(page, "overlay"):
-                page.overlay.append(geo_service)
-        except Exception:
-            geo_service = None
-
     async def on_gps_click(e):
-        show_snack(page, "Acquiring satellite GPS fix...")
-        # 1. Try native Android/iOS Geolocator first
-        if geo_service is not None:
+        show_snack("Acquiring GPS fix...", "#1e3a8a")
+        lat, lon, alt = None, None, None
+
+        if geolocator is not None:
             try:
-                if hasattr(geo_service, "request_permission"):
-                    await geo_service.request_permission()
-                pos = await geo_service.get_current_position()
-                if pos and getattr(pos, "latitude", None) is not None:
-                    apply_new_qth(
-                        pos.latitude,
-                        pos.longitude,
-                        getattr(pos, "altitude", 230.0),
-                        source_label="GPS Fix"
-                    )
-                    return
+                if hasattr(geolocator, "request_permission"):
+                    await geolocator.request_permission()
+                pos = await geolocator.get_current_position()
+                if pos is not None:
+                    lat = float(pos.latitude)
+                    lon = float(pos.longitude)
+                    if getattr(pos, "altitude", None) is not None:
+                        alt = float(pos.altitude)
+            except Exception:
+                lat, lon = None, None
+
+        if lat is None or lon is None:
+            try:
+                raw = await asyncio.to_thread(http_get_text, "https://ipapi.co/json/", 6)
+                geo = json.loads(raw)
+                if "latitude" in geo and "longitude" in geo:
+                    lat = float(geo["latitude"])
+                    lon = float(geo["longitude"])
             except Exception:
                 pass
 
-        # 2. Desktop / Fallback IP Geolocation if running on Windows without GPS hardware
-        try:
-            ip_txt = fetch_url_text("http://ip-api.com/json/?fields=status,lat,lon,city,regionName", 6)
-            ip_data = json.loads(ip_txt)
-            if ip_data.get("status") == "success":
-                loc_name = f"{ip_data.get('city', 'Net')}, {ip_data.get('regionName', '')}".strip(", ")
-                apply_new_qth(ip_data["lat"], ip_data["lon"], 230.0, source_label=f"Net QTH ({loc_name})")
-                return
-        except Exception:
-            pass
-
-        show_snack(page, "GPS unavailable. Check Android Location permissions or enter coords in Settings.")
-
-    # Weather Bar Controls
-    wx_kp = ft.Text("--", weight=ft.FontWeight.BOLD, color="#38bdf8", size=12)
-    wx_sfi = ft.Text("--", weight=ft.FontWeight.BOLD, color="#38bdf8", size=12)
-    wx_sky = ft.Text("--", weight=ft.FontWeight.BOLD, color="#38bdf8", size=12)
-    wx_tmp = ft.Text("--", weight=ft.FontWeight.BOLD, color="#38bdf8", size=12)
-
-    # Radar Canvas
-    radar_canvas = cv.Canvas(width=280, height=280, shapes=[])
-
-    # Selected Satellite Banner Controls
-    sel_name = ft.Text("Syncing Satellites...", size=15, weight=ft.FontWeight.BOLD, color="#e2e8f0")
-    sel_sub = ft.Text("Fetching orbital TLE data...", size=11, color="#94a3b8")
-    sel_rx = ft.Text("---.---- MHz", size=16, weight=ft.FontWeight.BOLD, font_family="monospace", color="#22c55e")
-    sel_tx = ft.Text("---.---- MHz", size=16, weight=ft.FontWeight.BOLD, font_family="monospace", color="#f59e0b")
-
-    sat_list_col = ft.Column(spacing=8, scroll=ft.ScrollMode.AUTO, expand=True)
-
-    # --- Dialogs ---
-    qso_call_in = ft.TextField(label="Worked Callsign", capitalization=ft.TextCapitalization.CHARACTERS)
-    qso_grid_in = ft.TextField(label="Their Grid Square", capitalization=ft.TextCapitalization.CHARACTERS)
-    qso_note_in = ft.TextField(label="Signal Report / Notes", value="59 / 59 FM Sat")
-
-    def save_qso(e):
-        call = (qso_call_in.value or "").strip().upper()
-        if not call:
-            return
-        grid = (qso_grid_in.value or "").strip().upper()
-        note = (qso_note_in.value or "").strip()
-        sat_name = app_state["selected"]
-        freq_txt = sel_rx.value.split(" ")[0]
-        if "---" in freq_txt or "VISUAL" in freq_txt:
-            freq_txt = "0.0000"
-
-        now = datetime.now(timezone.utc)
-        adif_line = (
-            f"<CALL:{len(call)}>{call} "
-            f"<QSO_DATE:8>{now.strftime('%Y%m%d')} <TIME_ON:6>{now.strftime('%H%M%S')} "
-            f"<SAT_NAME:{len(sat_name)}>{sat_name} <PROP_MODE:3>SAT "
-            f"<FREQ:{len(freq_txt)}>{freq_txt} <GRIDSQUARE:{len(grid)}>{grid} "
-            f"<STATION_CALLSIGN:{len(station['callsign'])}>{station['callsign']} "
-            f"<MY_GRIDSQUARE:6>{latlon_to_grid(station['lat'], station['lon'])} "
-            f"<COMMENT:{len(note)}>{note} <EOR>\n"
-        )
-        write_hdr = not os.path.exists(LOG_FILE)
-        with open(LOG_FILE, "a", encoding="utf-8") as f:
-            if write_hdr:
-                f.write("HamSatNative ADIF Export\n<EOH>\n")
-            f.write(adif_line)
-
-        qso_call_in.value = ""
-        close_dialog(page, qso_dialog)
-        show_snack(page, f"Saved QSO with {call} to ADIF log!")
-
-    qso_dialog = ft.AlertDialog(
-        title=ft.Text("Log Satellite QSO"),
-        content=ft.Column([qso_call_in, qso_grid_in, qso_note_in], tight=True, width=320),
-        actions=[
-            ft.TextButton("Cancel", on_click=lambda e: close_dialog(page, qso_dialog)),
-            make_btn("Save ADIF", save_qso, primary=True),
-        ],
-    )
-
-    # Settings Dialog
-    set_call_in = ft.TextField(label="Your Callsign", value=station["callsign"])
-    set_lat_in = ft.TextField(label="Latitude", value=str(station["lat"]))
-    set_lon_in = ft.TextField(label="Longitude", value=str(station["lon"]))
-    set_el_in = ft.TextField(label="Min Pass Elevation (deg)", value=str(station["min_el"]))
-
-    def save_settings(e):
-        try:
-            station["callsign"] = (set_call_in.value or "WSNS675").strip().upper()
-            station["lat"] = float(set_lat_in.value)
-            station["lon"] = float(set_lon_in.value)
-            station["min_el"] = float(set_el_in.value)
-            save_station(station)
-            hdr_call.value = f"HAMSAT // {station['callsign']}"
-            hdr_qth.value = f"Grid: {latlon_to_grid(station['lat'], station['lon'])} ({station['lat']:.2f}, {station['lon']:.2f})"
-            threading.Thread(target=update_weather, daemon=True).start()
-        except ValueError:
-            pass
-        close_dialog(page, settings_dialog)
-
-    def sync_tle_click(e):
-        close_dialog(page, settings_dialog)
-        show_snack(page, "Syncing TLEs & Space Weather...")
-        threading.Thread(target=update_tles, daemon=True).start()
-        threading.Thread(target=update_weather, daemon=True).start()
-
-    settings_dialog = ft.AlertDialog(
-        title=ft.Text("Station Settings"),
-        content=ft.Column([
-            set_call_in, set_lat_in, set_lon_in, set_el_in,
-            ft.OutlinedButton("Force TLE & Weather Sync", on_click=sync_tle_click)
-        ], tight=True, width=320),
-        actions=[
-            ft.TextButton("Cancel", on_click=lambda e: close_dialog(page, settings_dialog)),
-            make_btn("Save", save_settings, primary=True),
-        ],
-    )
+        if lat is not None and lon is not None:
+            state["station"]["lat"] = round(lat, 5)
+            state["station"]["lon"] = round(lon, 5)
+            if alt is not None:
+                state["station"]["alt"] = round(alt, 1)
+            save_station(state["station"])
+            refresh_station_label()
+            grid = latlon_to_grid(lat, lon)
+            show_snack(f"GPS updated: {grid} ({lat:.4f}, {lon:.4f})", "#065f46")
+            await asyncio.to_thread(sync_data, False)
+            refresh_ui()
+        else:
+            show_snack("GPS unavailable — check Location permissions", "#991b1b")
 
     def open_settings(e):
-        set_call_in.value = station["callsign"]
-        set_lat_in.value = str(station["lat"])
-        set_lon_in.value = str(station["lon"])
-        set_el_in.value = str(station["min_el"])
-        show_dialog(page, settings_dialog)
+        st = state["station"]
+        tf_call = ft.TextField(label="Callsign", value=st["callsign"])
+        tf_lat = ft.TextField(label="Latitude", value=str(st["lat"]))
+        tf_lon = ft.TextField(label="Longitude", value=str(st["lon"]))
+        tf_el = ft.TextField(label="Min Elevation (deg)", value=str(st["min_el"]))
 
-    # Logs Dialog
-    logs_col = ft.Column(scroll=ft.ScrollMode.AUTO, height=280, width=320)
-    logs_dialog = ft.AlertDialog(
-        title=ft.Text("ADIF QSO Logs"),
-        content=logs_col,
-        actions=[ft.TextButton("Close", on_click=lambda e: close_dialog(page, logs_dialog))]
-    )
-
-    def open_logs(e):
-        logs_col.controls.clear()
-        if os.path.exists(LOG_FILE):
-            with open(LOG_FILE, "r", encoding="utf-8") as f:
-                lines = [l.strip() for l in f if "<CALL:" in l]
-            if lines:
-                for line in reversed(lines):
-                    logs_col.controls.append(
-                        ft.Container(
-                            content=ft.Text(line, size=11, font_family="monospace"),
-                            bgcolor="#0b101b", padding=8, border_radius=6
-                        )
-                    )
-            else:
-                logs_col.controls.append(ft.Text("No QSOs logged yet.", color="#94a3b8"))
-        else:
-            logs_col.controls.append(ft.Text("No QSOs logged yet.", color="#94a3b8"))
-        show_dialog(page, logs_dialog)
-
-    def draw_radar(sat):
-        w, h = 280, 280
-        cx, cy = w / 2, h / 2
-        R = w * 0.41
-
-        grid_paint = ft.Paint(color="#1e293b", stroke_width=1.5, style=ft.PaintingStyle.STROKE)
-        shapes = [
-            cv.Circle(cx, cy, R, paint=ft.Paint(color="#0f172a", style=ft.PaintingStyle.FILL)),
-            cv.Circle(cx, cy, R, paint=grid_paint),
-            cv.Circle(cx, cy, R * (2/3), paint=grid_paint),
-            cv.Circle(cx, cy, R * (1/3), paint=grid_paint),
-            cv.Line(cx - R, cy, cx + R, cy, paint=grid_paint),
-            cv.Line(cx, cy - R, cx, cy + R, paint=grid_paint),
-            cv.Text(cx - 5, cy - R - 18, "N", style=ft.TextStyle(color="#64748b", size=12, weight=ft.FontWeight.BOLD)),
-            cv.Text(cx - 4, cy + R + 4, "S", style=ft.TextStyle(color="#64748b", size=12, weight=ft.FontWeight.BOLD)),
-            cv.Text(cx - R - 16, cy - 7, "W", style=ft.TextStyle(color="#64748b", size=12, weight=ft.FontWeight.BOLD)),
-            cv.Text(cx + R + 6, cy - 7, "E", style=ft.TextStyle(color="#64748b", size=12, weight=ft.FontWeight.BOLD)),
-        ]
-
-        def to_xy(az, el):
-            r = R * (1.0 - max(0.0, el) / 90.0)
-            rad = math.radians(az - 90.0)
-            return cx + r * math.cos(rad), cy + r * math.sin(rad)
-
-        if sat and sat["next_pass"] and len(sat["next_pass"]["track"]) > 1:
-            pts = [to_xy(p[0], p[1]) for p in sat["next_pass"]["track"]]
-            track_color = "#22c55e" if sat["active"] else "#38bdf8"
-            shapes.append(
-                cv.Path(
-                    [cv.Path.MoveTo(pts[0][0], pts[0][1])] + [cv.Path.LineTo(p[0], p[1]) for p in pts[1:]],
-                    paint=ft.Paint(color=track_color, stroke_width=2.5, style=ft.PaintingStyle.STROKE)
-                )
-            )
-            shapes.append(cv.Circle(pts[0][0], pts[0][1], 4, paint=ft.Paint(color="#38bdf8")))
-
-        if sat and sat["el"] > 0:
-            sx, sy = to_xy(sat["az"], sat["el"])
-            shapes.append(cv.Circle(sx, sy, 7, paint=ft.Paint(color="#22c55e")))
-            shapes.append(cv.Circle(sx, sy, 7, paint=ft.Paint(color="#ffffff", stroke_width=2, style=ft.PaintingStyle.STROKE)))
-
-        radar_canvas.shapes = shapes
-
-    # Filter Chips
-    filter_row = ft.Row(scroll=ft.ScrollMode.AUTO, spacing=6)
-
-    def make_chip(label, code):
-        def on_tap(e):
-            app_state["filter"] = code
-            for c in filter_row.controls:
-                c.bgcolor = "#38bdf8" if c.data == code else "#131c2e"
-                c.content.color = "#090e17" if c.data == code else "#94a3b8"
-            page.update()
-
-        return ft.Container(
-            data=code,
-            content=ft.Text(label, size=12, weight=ft.FontWeight.BOLD, color="#090e17" if code == "ALL" else "#94a3b8"),
-            bgcolor="#38bdf8" if code == "ALL" else "#131c2e",
-            border=border_all(1, "#23314d"),
-            border_radius=20,
-            padding=pad_sym(horizontal=12, vertical=5),
-            on_click=on_tap
-        )
-
-    for lbl, cd in [("All", "ALL"), ("FM Voice", "FM"), ("Linear", "LINEAR"), ("Weather", "WX"), ("APRS", "DATA"), ("Visual", "VIS")]:
-        filter_row.controls.append(make_chip(lbl, cd))
-
-    # Build Layout
-    page.add(
-        # Header with One-Tap GPS Button
-        ft.Container(
-            bgcolor="#0f172a",
-            padding=pad_sym(horizontal=12, vertical=10),
-            border=border_bottom(1, "#23314d"),
-            content=ft.Row(
-                alignment=ft.MainAxisAlignment.SPACE_BETWEEN,
-                controls=[
-                    ft.Column([hdr_call, hdr_qth], spacing=2, expand=True),
-                    ft.Row([
-                        make_btn("GPS", on_gps_click, primary=True),
-                        ft.OutlinedButton("Logs", on_click=open_logs),
-                        ft.OutlinedButton("Set", on_click=open_settings),
-                    ], spacing=4)
-                ]
-            )
-        ),
-        # Weather Bar
-        ft.Container(
-            bgcolor="#111827",
-            padding=pad_sym(horizontal=10, vertical=6),
-            border=border_bottom(1, "#23314d"),
-            content=ft.Row(
-                alignment=ft.MainAxisAlignment.SPACE_AROUND,
-                controls=[
-                    ft.Row([ft.Text("Kp:", size=12, color="#94a3b8"), wx_kp], spacing=4),
-                    ft.Row([ft.Text("SFI:", size=12, color="#94a3b8"), wx_sfi], spacing=4),
-                    ft.Row([ft.Text("Sky:", size=12, color="#94a3b8"), wx_sky], spacing=4),
-                    ft.Row([ft.Text("Temp:", size=12, color="#94a3b8"), wx_tmp], spacing=4),
-                ]
-            )
-        ),
-        # Radar + Selected Satellite Panel
-        ft.Container(
-            padding=pad_sym(horizontal=12, vertical=8),
-            content=ft.Column(
-                horizontal_alignment=ft.CrossAxisAlignment.CENTER,
-                spacing=8,
-                controls=[
-                    radar_canvas,
-                    ft.Container(
-                        bgcolor="#131c2e",
-                        border=border_all(1, "#23314d"),
-                        border_radius=10,
-                        padding=10,
-                        content=ft.Column([
-                            ft.Row(
-                                alignment=ft.MainAxisAlignment.SPACE_BETWEEN,
-                                controls=[
-                                    ft.Column([sel_name, sel_sub], spacing=2, expand=True),
-                                    make_btn("+ Log QSO", lambda e: show_dialog(page, qso_dialog), primary=True)
-                                ]
-                            ),
-                            ft.Row([
-                                ft.Container(
-                                    expand=True, bgcolor="#0b1120", padding=8, border_radius=8,
-                                    border=border_all(1, "#1e293b"),
-                                    content=ft.Column([
-                                        ft.Text("RX DOWNLINK", size=10, color="#94a3b8"),
-                                        sel_rx
-                                    ], spacing=2)
-                                ),
-                                ft.Container(
-                                    expand=True, bgcolor="#0b1120", padding=8, border_radius=8,
-                                    border=border_all(1, "#1e293b"),
-                                    content=ft.Column([
-                                        ft.Text("TX UPLINK", size=10, color="#94a3b8"),
-                                        sel_tx
-                                    ], spacing=2)
-                                ),
-                            ], spacing=8)
-                        ], spacing=8)
-                    ),
-                    filter_row
-                ]
-            )
-        ),
-        # Satellite List
-        ft.Container(
-            padding=pad_sym(horizontal=12),
-            expand=True,
-            content=sat_list_col
-        )
-    )
-
-    def ui_loop():
-        load_cached_tles()
-        threading.Thread(target=update_tles, daemon=True).start()
-        threading.Thread(target=update_weather, daemon=True).start()
-        last_wx = time.time()
-
-        while app_state["running"]:
-            if time.time() - last_wx > 1800:
-                last_wx = time.time()
-                threading.Thread(target=update_weather, daemon=True).start()
-
-            with state_lock:
-                wx_kp.value = wx_cache["kp"]
-                wx_sfi.value = wx_cache["sfi"]
-                wx_sky.value = wx_cache["clouds"]
-                wx_tmp.value = wx_cache["temp"]
-
-            now_ts, sats = compute_all_satellites()
-            if sats:
-                sel_sat = next((s for s in sats if s["name"] == app_state["selected"]), sats[0])
-                app_state["selected"] = sel_sat["name"]
-
-                sel_name.value = f"{sel_sat['name']} ({sel_sat['mode']})"
-                if sel_sat["active"]:
-                    sel_sub.value = f"LIVE: Az {sel_sat['az']}° | El {sel_sat['el']}° | Range {sel_sat['range_km']} km"
-                elif sel_sat["next_pass"]:
-                    t_aos = datetime.fromtimestamp(sel_sat["next_pass"]["aos"]).strftime("%I:%M %p")
-                    sel_sub.value = f"Next AOS: {t_aos} (Max El {sel_sat['next_pass']['max_el']}°)"
-                else:
-                    sel_sub.value = "Below Horizon"
-
-                sel_rx.value = f"{sel_sat['dn_dop']:.4f} MHz" if sel_sat["dn_base"] > 0 else "VISUAL / NO RX"
-                tone_s = f" [{sel_sat['tone']}]" if sel_sat["tone"] != "None" else ""
-                sel_tx.value = f"{sel_sat['up_dop']:.4f} MHz{tone_s}" if sel_sat["up_base"] > 0 else "RX ONLY"
-
-                draw_radar(sel_sat)
-
-                cards = []
-                for s in sats:
-                    if app_state["filter"] != "ALL" and s["cat"] != app_state["filter"]:
-                        continue
-
-                    is_sel = (s["name"] == sel_sat["name"])
-                    if s["active"]:
-                        right_ctrl = ft.Column([
-                            ft.Container(
-                                content=ft.Text("AOS LIVE", size=10, weight=ft.FontWeight.BOLD, color="#052e16"),
-                                bgcolor="#22c55e", padding=pad_sym(horizontal=6, vertical=2), border_radius=4
-                            ),
-                            ft.Text(f"Az {s['az']}° | El {s['el']}°", size=11, color="#94a3b8")
-                        ], horizontal_alignment=ft.CrossAxisAlignment.END, spacing=2)
-                    elif s["next_pass"]:
-                        diff = s["next_pass"]["aos"] - now_ts
-                        t_str = datetime.fromtimestamp(s["next_pass"]["aos"]).strftime("%I:%M %p")
-                        right_ctrl = ft.Column([
-                            ft.Text(f"T-{fmt_countdown(diff)}", size=13, weight=ft.FontWeight.BOLD, font_family="monospace", color="#38bdf8"),
-                            ft.Text(f"{t_str} | Max {s['next_pass']['max_el']}°", size=11, color="#94a3b8")
-                        ], horizontal_alignment=ft.CrossAxisAlignment.END, spacing=2)
-                    else:
-                        right_ctrl = ft.Text(f"No pass >{station['min_el']}°", size=11, color="#94a3b8")
-
-                    freq_hint = f"RX {s['dn_dop']:.3f}" if s["dn_base"] > 0 else s["mode"]
-
-                    def make_card_click(name):
-                        return lambda e: app_state.update({"selected": name})
-
-                    cards.append(
-                        ft.Container(
-                            bgcolor="#112224" if s["active"] else "#131c2e",
-                            border=border_all(2 if is_sel else 1, "#38bdf8" if is_sel else "#23314d"),
-                            border_radius=10,
-                            padding=10,
-                            on_click=make_card_click(s["name"]),
-                            content=ft.Row(
-                                alignment=ft.MainAxisAlignment.SPACE_BETWEEN,
-                                controls=[
-                                    ft.Column([
-                                        ft.Text(s["name"], size=14, weight=ft.FontWeight.BOLD, color="#e2e8f0"),
-                                        ft.Text(f"{s['mode']} • {freq_hint}", size=11, color="#94a3b8")
-                                    ], spacing=2),
-                                    right_ctrl
-                                ]
-                            )
-                        )
-                    )
-                sat_list_col.controls = cards
-
+        def save_clicked(ev):
             try:
-                page.update()
-            except Exception:
-                break
-            time.sleep(1.0)
+                st["callsign"] = tf_call.value.strip().upper() or "N0CALL"
+                st["lat"] = float(tf_lat.value)
+                st["lon"] = float(tf_lon.value)
+                st["min_el"] = float(tf_el.value)
+                save_station(st)
+                refresh_station_label()
+                close_dialog_compat(page, dlg)
+                show_snack("Station saved — recalculating passes...", "#065f46")
+                threading.Thread(target=lambda: (sync_data(False), refresh_ui()), daemon=True).start()
+            except ValueError:
+                show_snack("Invalid latitude, longitude, or elevation", "#991b1b")
 
-    threading.Thread(target=ui_loop, daemon=True).start()
+        def force_sync_clicked(ev):
+            close_dialog_compat(page, dlg)
+            show_snack("Syncing TLEs & Weather...", "#1e3a8a")
+            threading.Thread(target=lambda: (sync_data(True), refresh_ui()), daemon=True).start()
+
+        dlg = ft.AlertDialog(
+            title=ft.Text("Station Settings"),
+            content=ft.Column(tight=True, spacing=10, controls=[tf_call, tf_lat, tf_lon, tf_el]),
+            actions=[
+                ft.TextButton("Sync TLEs", on_click=force_sync_clicked),
+                ft.TextButton("Cancel", on_click=lambda ev: close_dialog_compat(page, dlg)),
+                ft.Button("Save", on_click=save_clicked),
+            ],
+        )
+        open_dialog_compat(page, dlg)
+
+    def open_log_qso(e):
+        tf_call = ft.TextField(label="Worked Callsign (e.g. W1AW)", autofocus=True)
+        tf_grid = ft.TextField(label="Their Grid (optional)")
+        tf_rst = ft.TextField(label="RST Sent / Rcvd", value="59 / 59")
+
+        def save_qso(ev):
+            call = tf_call.value.strip().upper()
+            if not call:
+                show_snack("Enter a callsign to log", "#991b1b")
+                return
+            now = datetime.now(timezone.utc)
+            st = state["station"]
+            my_grid = latlon_to_grid(st["lat"], st["lon"])
+            sat_name = state["selected"]
+            their_grid = tf_grid.value.strip().upper()
+            rst_parts = tf_rst.value.split("/")
+            rst_s = rst_parts[0].strip() if rst_parts else "59"
+            rst_r = rst_parts[1].strip() if len(rst_parts) > 1 else "59"
+
+            rec = (
+                f"<CALL:{len(call)}>{call} "
+                f"<QSO_DATE:8>{now.strftime('%Y%m%d')} "
+                f"<TIME_ON:6>{now.strftime('%H%M%S')} "
+                f"<SAT_NAME:{len(sat_name)}>{sat_name} "
+                f"<PROP_MODE:3>SAT "
+                f"<MY_GRIDSQUARE:6>{my_grid} "
+                f"<RST_SENT:{len(rst_s)}>{rst_s} "
+                f"<RST_RCVD:{len(rst_r)}>{rst_r} "
+            )
+            if their_grid:
+                rec += f"<GRIDSQUARE:{len(their_grid)}>{their_grid} "
+            rec += "<EOR>
+"
+
+            with open(ADIF_FILE, "a", encoding="utf-8") as f:
+                f.write(rec)
+            close_dialog_compat(page, dlg)
+            show_snack(f"Logged {call} on {sat_name} ({my_grid})", "#065f46")
+
+        dlg = ft.AlertDialog(
+            title=ft.Text(f"Log QSO • {state['selected']}"),
+            content=ft.Column(tight=True, spacing=10, controls=[tf_call, tf_grid, tf_rst]),
+            actions=[
+                ft.TextButton("Cancel", on_click=lambda ev: close_dialog_compat(page, dlg)),
+                ft.Button("Save ADIF", on_click=save_qso),
+            ],
+        )
+        open_dialog_compat(page, dlg)
+
+    def open_view_logs(e):
+        if os.path.exists(ADIF_FILE):
+            with open(ADIF_FILE, "r", encoding="utf-8") as f:
+                lines = [ln.strip() for ln in f.readlines() if ln.strip()]
+            text = "
+
+".join(reversed(lines[-25:])) if lines else "No QSOs logged yet."
+        else:
+            text = "No QSOs logged yet."
+
+        dlg = ft.AlertDialog(
+            title=ft.Text("ADIF QSO Log"),
+            content=ft.Container(
+                width=320,
+                height=260,
+                content=ft.Column(scroll=ft.ScrollMode.AUTO, controls=[ft.Text(text, size=11)]),
+            ),
+            actions=[ft.TextButton("Close", on_click=lambda ev: close_dialog_compat(page, dlg))],
+        )
+        open_dialog_compat(page, dlg)
+
+    # Top bar wrapped in SafeArea + generous top padding so Android status bar never overlaps it
+    header_bar = ft.Container(
+        bgcolor="#0f172a",
+        border=border_bottom(1, "#1e293b"),
+        padding=pad_only(left=14, top=36, right=14, bottom=10),
+        content=ft.Row(
+            alignment=ft.MainAxisAlignment.SPACE_BETWEEN,
+            controls=[
+                ft.Column(
+                    spacing=2,
+                    controls=[
+                        ft.Text("HamSat Native", size=17, weight=ft.FontWeight.BOLD, color="#38bdf8"),
+                        station_sub,
+                    ],
+                ),
+                ft.Row(
+                    spacing=2,
+                    controls=[
+                        ft.TextButton("GPS", on_click=on_gps_click),
+                        ft.TextButton("Logs", on_click=open_view_logs),
+                        ft.TextButton("Set", on_click=open_settings),
+                    ],
+                ),
+            ],
+        ),
+    )
+
+    # Space weather & local sky bar
+    wx_bar = ft.Container(
+        bgcolor="#111a2e",
+        border=border_all(1, "#1e293b"),
+        border_radius=10,
+        padding=pad_sym(horizontal=10, vertical=8),
+        content=ft.Row(
+            alignment=ft.MainAxisAlignment.SPACE_AROUND,
+            controls=[wx_kp, wx_sfi, wx_sky, wx_temp],
+        ),
+    )
+
+    # Selected sat card
+    selected_card = ft.Container(
+        bgcolor="#111a2e",
+        border=border_all(1, "#1e293b"),
+        border_radius=12,
+        padding=14,
+        content=ft.Column(
+            spacing=10,
+            controls=[
+                ft.Row(
+                    alignment=ft.MainAxisAlignment.SPACE_BETWEEN,
+                    controls=[
+                        ft.Column(spacing=2, controls=[sel_title, sel_mode]),
+                        sel_status,
+                    ],
+                ),
+                ft.Row(
+                    controls=[
+                        ft.Container(
+                            expand=True,
+                            bgcolor="#0b1220",
+                            border_radius=8,
+                            padding=8,
+                            content=ft.Column(
+                                spacing=2,
+                                controls=[ft.Text("AZ / EL", size=10, color="#94a3b8"), val_az_el],
+                            ),
+                        ),
+                        ft.Container(
+                            expand=True,
+                            bgcolor="#0b1220",
+                            border_radius=8,
+                            padding=8,
+                            content=ft.Column(
+                                spacing=2,
+                                controls=[ft.Text("NEXT PASS", size=10, color="#94a3b8"), val_next],
+                            ),
+                        ),
+                    ],
+                ),
+                ft.Row(
+                    controls=[
+                        ft.Container(
+                            expand=True,
+                            bgcolor="#0b1220",
+                            border_radius=8,
+                            padding=8,
+                            content=ft.Column(
+                                spacing=2,
+                                controls=[ft.Text("DOWNLINK (RX)", size=10, color="#94a3b8"), val_rx],
+                            ),
+                        ),
+                        ft.Container(
+                            expand=True,
+                            bgcolor="#0b1220",
+                            border_radius=8,
+                            padding=8,
+                            content=ft.Column(
+                                spacing=2,
+                                controls=[ft.Text("UPLINK (TX)", size=10, color="#94a3b8"), val_tx],
+                            ),
+                        ),
+                    ],
+                ),
+                val_sub,
+                ft.Container(alignment=ft.Alignment.CENTER, content=radar_canvas),
+                ft.Container(
+                    alignment=ft.Alignment.CENTER,
+                    content=ft.Button("Log QSO (ADIF)", on_click=open_log_qso),
+                ),
+            ],
+        ),
+    )
+
+    body_col = ft.Container(
+        padding=12,
+        content=ft.Column(
+            spacing=10,
+            controls=[
+                wx_bar,
+                selected_card,
+                ft.Text("SATELLITES (TAP TO SELECT)", size=11, weight=ft.FontWeight.BOLD, color="#94a3b8"),
+                sat_list_col,
+            ],
+        ),
+    )
+
+    main_layout = ft.Column(spacing=0, controls=[header_bar, body_col])
+
+    # Wrap in ft.SafeArea so Android status bar and camera cutout are always respected
+    if hasattr(ft, "SafeArea"):
+        page.add(ft.SafeArea(content=main_layout, top=True, bottom=True))
+    else:
+        page.add(main_layout)
+
+    async def background_loop():
+        await asyncio.to_thread(sync_data, False)
+        state["last_tle_sync"] = time.time()
+        state["last_wx_sync"] = time.time()
+        refresh_ui()
+        while True:
+            await asyncio.sleep(1.0)
+            now = time.time()
+            if now - state["last_wx_sync"] > 900:
+                await asyncio.to_thread(sync_data, False)
+                state["last_wx_sync"] = now
+            refresh_ui()
+
+    page.run_task(background_loop)
 
 
 if __name__ == "__main__":
