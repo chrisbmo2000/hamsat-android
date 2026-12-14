@@ -12,6 +12,11 @@ import flet as ft
 from sgp4.api import Satrec, jday
 
 try:
+    import flet.canvas as cv
+except Exception:
+    cv = getattr(ft, "canvas", None)
+
+try:
     import flet_geolocator as ftg
 except Exception:
     ftg = None
@@ -261,7 +266,8 @@ def main(page: ft.Page):
     tx_text = ft.Text("TX: ---.--- MHz", size=16, weight=ft.FontWeight.BOLD, color="#f59e0b")
     pos_text = ft.Text("AZ: --- deg | EL: --- deg | RNG: ---- km", size=13, color="#cbd5e1")
 
-    radar_canvas = ft.canvas.Canvas(width=260, height=260)
+    radar_canvas = cv.Canvas(width=260, height=260) if cv else None
+    radar_stack = ft.Stack(width=260, height=260)
     pass_list = ft.Column(spacing=6)
     sat_dropdown = ft.Dropdown(
         label="Satellite",
@@ -357,31 +363,53 @@ def main(page: ft.Page):
 
     def draw_radar(pts, cur_az, cur_el):
         cx, cy, rad = 130.0, 130.0, 112.0
-        shapes = [
-            ft.canvas.Circle(cx, cy, rad, paint=ft.Paint(color="#0f172a", style=ft.PaintingStyle.FILL)),
-            ft.canvas.Circle(cx, cy, rad, paint=ft.Paint(color="#334155", stroke_width=1.5, style=ft.PaintingStyle.STROKE)),
-            ft.canvas.Circle(cx, cy, rad * 0.66, paint=ft.Paint(color="#1e293b", stroke_width=1, style=ft.PaintingStyle.STROKE)),
-            ft.canvas.Circle(cx, cy, rad * 0.33, paint=ft.Paint(color="#1e293b", stroke_width=1, style=ft.PaintingStyle.STROKE)),
-            ft.canvas.Line(cx - rad, cy, cx + rad, cy, paint=ft.Paint(color="#1e293b", stroke_width=1)),
-            ft.canvas.Line(cx, cy - rad, cx, cy + rad, paint=ft.Paint(color="#1e293b", stroke_width=1)),
+        if radar_canvas is not None:
+            shapes = [
+                cv.Circle(cx, cy, rad, paint=ft.Paint(color="#0f172a", style=ft.PaintingStyle.FILL)),
+                cv.Circle(cx, cy, rad, paint=ft.Paint(color="#334155", stroke_width=1.5, style=ft.PaintingStyle.STROKE)),
+                cv.Circle(cx, cy, rad * 0.66, paint=ft.Paint(color="#1e293b", stroke_width=1, style=ft.PaintingStyle.STROKE)),
+                cv.Circle(cx, cy, rad * 0.33, paint=ft.Paint(color="#1e293b", stroke_width=1, style=ft.PaintingStyle.STROKE)),
+                cv.Line(cx - rad, cy, cx + rad, cy, paint=ft.Paint(color="#1e293b", stroke_width=1)),
+                cv.Line(cx, cy - rad, cx, cy + rad, paint=ft.Paint(color="#1e293b", stroke_width=1)),
+            ]
+            if len(pts) > 1:
+                for i in range(len(pts) - 1):
+                    az1, el1 = pts[i]
+                    az2, el2 = pts[i + 1]
+                    r1 = rad * (1.0 - max(0.0, el1) / 90.0)
+                    r2 = rad * (1.0 - max(0.0, el2) / 90.0)
+                    x1 = cx + r1 * math.sin(math.radians(az1))
+                    y1 = cy - r1 * math.cos(math.radians(az1))
+                    x2 = cx + r2 * math.sin(math.radians(az2))
+                    y2 = cy - r2 * math.cos(math.radians(az2))
+                    shapes.append(cv.Line(x1, y1, x2, y2, paint=ft.Paint(color="#38bdf8", stroke_width=2)))
+            if cur_el >= 0.0:
+                rr = rad * (1.0 - min(90.0, cur_el) / 90.0)
+                sx = cx + rr * math.sin(math.radians(cur_az))
+                sy = cy - rr * math.cos(math.radians(cur_az))
+                shapes.append(cv.Circle(sx, sy, 6, paint=ft.Paint(color="#22c55e", style=ft.PaintingStyle.FILL)))
+            radar_canvas.shapes = shapes
+            return
+
+        # Fallback Stack-based polar radar if canvas is unavailable
+        ctrls = [
+            ft.Container(width=rad * 2, height=rad * 2, left=cx - rad, top=cy - rad, bgcolor="#0f172a", border_radius=rad, border=border_all(1.5, "#334155")),
+            ft.Container(width=rad * 1.32, height=rad * 1.32, left=cx - rad * 0.66, top=cy - rad * 0.66, border_radius=rad * 0.66, border=border_all(1, "#1e293b")),
+            ft.Container(width=rad * 0.66, height=rad * 0.66, left=cx - rad * 0.33, top=cy - rad * 0.33, border_radius=rad * 0.33, border=border_all(1, "#1e293b")),
+            ft.Container(width=rad * 2, height=1, left=cx - rad, top=cy, bgcolor="#1e293b"),
+            ft.Container(width=1, height=rad * 2, left=cx, top=cy - rad, bgcolor="#1e293b"),
         ]
-        if len(pts) > 1:
-            for i in range(len(pts) - 1):
-                az1, el1 = pts[i]
-                az2, el2 = pts[i + 1]
-                r1 = rad * (1.0 - max(0.0, el1) / 90.0)
-                r2 = rad * (1.0 - max(0.0, el2) / 90.0)
-                x1 = cx + r1 * math.sin(math.radians(az1))
-                y1 = cy - r1 * math.cos(math.radians(az1))
-                x2 = cx + r2 * math.sin(math.radians(az2))
-                y2 = cy - r2 * math.cos(math.radians(az2))
-                shapes.append(ft.canvas.Line(x1, y1, x2, y2, paint=ft.Paint(color="#38bdf8", stroke_width=2)))
+        for az_p, el_p in pts[::2]:
+            rp = rad * (1.0 - max(0.0, el_p) / 90.0)
+            px = cx + rp * math.sin(math.radians(az_p)) - 2
+            py = cy - rp * math.cos(math.radians(az_p)) - 2
+            ctrls.append(ft.Container(width=4, height=4, left=px, top=py, bgcolor="#38bdf8", border_radius=2))
         if cur_el >= 0.0:
             rr = rad * (1.0 - min(90.0, cur_el) / 90.0)
-            sx = cx + rr * math.sin(math.radians(cur_az))
-            sy = cy - rr * math.cos(math.radians(cur_az))
-            shapes.append(ft.canvas.Circle(sx, sy, 6, paint=ft.Paint(color="#22c55e", style=ft.PaintingStyle.FILL)))
-        radar_canvas.shapes = shapes
+            sx = cx + rr * math.sin(math.radians(cur_az)) - 6
+            sy = cy - rr * math.cos(math.radians(cur_az)) - 6
+            ctrls.append(ft.Container(width=12, height=12, left=sx, top=sy, bgcolor="#22c55e", border_radius=6))
+        radar_stack.controls = ctrls
 
     def refresh_ui():
         sat = next((s for s in cfg["sats"] if s["norad"] == selected_norad), cfg["sats"][0])
@@ -584,8 +612,9 @@ def main(page: ft.Page):
         border=border_all(1, "#1e293b"),
     )
 
+    radar_widget = radar_canvas if radar_canvas is not None else radar_stack
     radar_card = ft.Container(
-        content=ft.Column([radar_canvas], horizontal_alignment=ft.CrossAxisAlignment.CENTER),
+        content=ft.Column([radar_widget], horizontal_alignment=ft.CrossAxisAlignment.CENTER),
         padding=8,
         bgcolor="#111827",
         border_radius=8,
