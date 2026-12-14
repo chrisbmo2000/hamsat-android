@@ -31,7 +31,7 @@ jobs:
       - name: Verify files and build APK
         run: |
           ls -la
-          yes | flet build apk --project hamsat --product "HamSat" --org "com.wsns675" --verbose
+          yes | flet build apk . --module-name main --project hamsat --product "HamSat" --org "com.wsns675" --verbose
 
       - name: Upload APK artifact
         uses: actions/upload-artifact@v6
