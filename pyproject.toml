@@ -6,7 +6,8 @@ requires-python = ">=3.9"
 dependencies = [
     "flet>=1.0.0",
     "flet-geolocator>=0.1.0",
-    "sgp4>=2.23"
+    "sgp4>=2.23",
+    "certifi>=2024.0.0"
 ]
 
 [tool.flet]
