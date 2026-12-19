@@ -435,12 +435,10 @@ def main(page: ft.Page):
             return
         try:
             with socket.create_connection((state["cat_ip"], int(state["cat_port"])), timeout=0.6) as sock:
-                cmd_dn = f"F {int(dn_mhz * 1_000_000)}
-".encode()
+                cmd_dn = f"F {int(dn_mhz * 1_000_000)}\n".encode()
                 sock.sendall(cmd_dn)
                 if up_mhz > 0:
-                    cmd_up = f"I {int(up_mhz * 1_000_000)}
-".encode()
+                    cmd_up = f"I {int(up_mhz * 1_000_000)}\n".encode()
                     sock.sendall(cmd_up)
         except Exception:
             pass
