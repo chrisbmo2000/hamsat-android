@@ -30,8 +30,38 @@ except ImportError:
     HAS_GEO = False
 
 # ==========================================
-# FLET VERSION COMPATIBILITY WRAPPERS
+# FLET 1.x / 0.28+ COMPATIBILITY WRAPPERS
 # ==========================================
+def show_dialog(page: ft.Page, dlg):
+    if hasattr(page, "open"):
+        page.open(dlg)
+    elif hasattr(page, "show_dialog"):
+        page.show_dialog(dlg)
+    else:
+        if dlg not in page.overlay:
+            page.overlay.append(dlg)
+        dlg.open = True
+        page.update()
+
+def hide_dialog(page: ft.Page, dlg):
+    if hasattr(page, "close"):
+        page.close(dlg)
+    elif hasattr(page, "pop_dialog"):
+        page.pop_dialog()
+    else:
+        dlg.open = False
+        page.update()
+
+def show_toast(page: ft.Page, msg: str):
+    sb = ft.SnackBar(ft.Text(msg))
+    if hasattr(page, "open"):
+        page.open(sb)
+    else:
+        if sb not in page.overlay:
+            page.overlay.append(sb)
+        sb.open = True
+        page.update()
+
 def make_button(text, on_click=None, bgcolor=None, color=None, height=36):
     if hasattr(ft, "ElevatedButton"):
         return ft.ElevatedButton(
@@ -378,7 +408,6 @@ def main(page: ft.Page):
             except Exception as ex:
                 last_err = type(ex).__name__
 
-        # Also fetch individual TLEs for any custom NORADs not in amateur/stations
         for s in state["sats"]:
             n = int(s["norad"])
             if n not in found and n not in state["tles"]:
@@ -716,8 +745,8 @@ def main(page: ft.Page):
                 refresh_ui()
 
             threading.Thread(target=_fetch_and_update, daemon=True).start()
-            page.close(dlg)
-            page.open(ft.SnackBar(ft.Text(f"Added {name} (NORAD {norad_id})!")))
+            hide_dialog(page, dlg)
+            show_toast(page, f"Added {name} (NORAD {norad_id})!")
             refresh_ui()
 
         dlg = ft.AlertDialog(
@@ -756,11 +785,11 @@ def main(page: ft.Page):
                 spacing=8,
             ),
             actions=[
-                ft.TextButton("Close", on_click=lambda ev: page.close(dlg)),
+                ft.TextButton("Close", on_click=lambda ev: hide_dialog(page, dlg)),
                 make_button("Add Satellite", on_click=add_sat_click, bgcolor="#16a34a", color="#ffffff"),
             ],
         )
-        page.open(dlg)
+        show_dialog(page, dlg)
 
     def open_qso_dialog(e):
         s = state["sats"][state["selected_sat_idx"]]
@@ -789,9 +818,8 @@ def main(page: ft.Page):
                     json.dump(state["qsos"], f, indent=2)
             except Exception:
                 pass
-            page.close(dlg)
-            page.open(ft.SnackBar(ft.Text(f"Logged QSO with {entry['their_call']} on {s['name']}!")))
-            page.update()
+            hide_dialog(page, dlg)
+            show_toast(page, f"Logged QSO with {entry['their_call']} on {s['name']}!")
 
         dlg = ft.AlertDialog(
             title=ft.Text(f"Log QSO - {s['name']}"),
@@ -801,11 +829,11 @@ def main(page: ft.Page):
                 ft.Row([rst_sent, rst_rcvd], spacing=10),
             ], tight=True),
             actions=[
-                ft.TextButton("Cancel", on_click=lambda ev: page.close(dlg)),
+                ft.TextButton("Cancel", on_click=lambda ev: hide_dialog(page, dlg)),
                 make_button("Save QSO", on_click=save_qso, bgcolor="#16a34a", color="#ffffff"),
             ],
         )
-        page.open(dlg)
+        show_dialog(page, dlg)
 
     def open_settings_dialog(e):
         tf_call = ft.TextField(label="Callsign", value=state["callsign"])
@@ -859,7 +887,7 @@ def main(page: ft.Page):
                 pass
             save_config()
             recompute_passes()
-            page.close(dlg)
+            hide_dialog(page, dlg)
             refresh_ui()
 
         dlg = ft.AlertDialog(
@@ -877,11 +905,11 @@ def main(page: ft.Page):
                 tf_port,
             ], tight=True, scroll=ft.ScrollMode.AUTO),
             actions=[
-                ft.TextButton("Cancel", on_click=lambda ev: page.close(dlg)),
+                ft.TextButton("Cancel", on_click=lambda ev: hide_dialog(page, dlg)),
                 make_button("Save", on_click=save_settings, bgcolor="#0284c7", color="#ffffff"),
             ],
         )
-        page.open(dlg)
+        show_dialog(page, dlg)
 
     def open_logbook_dialog(e):
         if not state["qsos"]:
@@ -903,9 +931,9 @@ def main(page: ft.Page):
         dlg = ft.AlertDialog(
             title=ft.Text(f"QSO Logbook ({len(state['qsos'])})"),
             content=ft.Column(items, tight=True, scroll=ft.ScrollMode.AUTO, spacing=6),
-            actions=[ft.TextButton("Close", on_click=lambda ev: page.close(dlg))],
+            actions=[ft.TextButton("Close", on_click=lambda ev: hide_dialog(page, dlg))],
         )
-        page.open(dlg)
+        show_dialog(page, dlg)
 
     def refresh_ui():
         now_utc = datetime.now(timezone.utc)
