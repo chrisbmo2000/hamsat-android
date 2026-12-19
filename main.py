@@ -341,6 +341,21 @@ def main(page: ft.Page):
                     pass
         state["satobjs"] = objs
 
+    def fetch_single_norad_tle(norad: int):
+        try:
+            u = f"https://celestrak.org/NORAD/elements/gp.php?CATNR={norad}&FORMAT=tle"
+            raw = fetch_url_text(u, timeout=10)
+            lines = [ln.strip() for ln in raw.splitlines() if ln.strip()]
+            for i in range(len(lines) - 2):
+                if lines[i + 1].startswith("1 ") and lines[i + 2].startswith("2 "):
+                    state["tles"][norad] = (lines[i + 1], lines[i + 2])
+                    rebuild_satobjs()
+                    recompute_passes()
+                    return True
+        except Exception:
+            pass
+        return False
+
     def fetch_tles():
         state["tle_status"] = "Fetching CelesTrak..."
         urls = [
@@ -362,6 +377,21 @@ def main(page: ft.Page):
                             pass
             except Exception as ex:
                 last_err = type(ex).__name__
+
+        # Also fetch individual TLEs for any custom NORADs not in amateur/stations
+        for s in state["sats"]:
+            n = int(s["norad"])
+            if n not in found and n not in state["tles"]:
+                try:
+                    u_cat = f"https://celestrak.org/NORAD/elements/gp.php?CATNR={n}&FORMAT=tle"
+                    raw_c = fetch_url_text(u_cat, timeout=8)
+                    lines_c = [ln.strip() for ln in raw_c.splitlines() if ln.strip()]
+                    for i in range(len(lines_c) - 2):
+                        if lines_c[i + 1].startswith("1 ") and lines_c[i + 2].startswith("2 "):
+                            found[n] = (lines_c[i + 1], lines_c[i + 2])
+                except Exception:
+                    pass
+
         if found:
             state["tles"].update(found)
             state["tle_status"] = f"TLE Live ({len(found)} sats)"
@@ -463,12 +493,15 @@ def main(page: ft.Page):
     radar_stack = ft.Stack(width=RADAR_SIZE, height=RADAR_SIZE)
     radar_status_txt = ft.Text("Waiting for orbital data...", size=11, color="#cbd5e1", text_align=ft.TextAlign.CENTER)
 
+    def build_dropdown_options():
+        return [ft.dropdown.Option(str(i), s["name"]) for i, s in enumerate(state["sats"])]
+
     sat_dropdown = ft.Dropdown(
         label="Active Satellite",
         expand=True,
         text_size=13,
         content_padding=pad_sym(10, 4),
-        options=[ft.dropdown.Option(str(i), s["name"]) for i, s in enumerate(state["sats"])],
+        options=build_dropdown_options(),
         value="0",
     )
     doppler_dn_txt = ft.Text("DN: ---.--- MHz", size=17, weight=ft.FontWeight.BOLD, color="#4ade80")
@@ -548,6 +581,186 @@ def main(page: ft.Page):
         refresh_ui()
 
     sat_dropdown.on_change = on_sat_change
+
+    # ==========================================
+    # + ADD / MANAGE SATELLITES DIALOG
+    # ==========================================
+    def open_add_sat_dialog(e):
+        tf_name = ft.TextField(label="Satellite Name (e.g. AO-73)", capitalization=ft.TextCapitalization.CHARACTERS)
+        tf_norad = ft.TextField(label="NORAD ID (e.g. 39444)", keyboard_type=ft.KeyboardType.NUMBER)
+        tf_dn = ft.TextField(label="Downlink MHz (e.g. 145.935)", value="145.800", keyboard_type=ft.KeyboardType.NUMBER)
+        tf_up = ft.TextField(label="Uplink MHz (0 for RX Only)", value="0.000", keyboard_type=ft.KeyboardType.NUMBER)
+        tf_tone = ft.TextField(label="PL Tone (e.g. 67.0 or None)", value="None")
+        tf_mode = ft.TextField(label="Mode (e.g. FM Voice, CW, APRS)", value="FM Voice")
+        lookup_status = ft.Text("", size=11, color="#38bdf8")
+
+        sat_toggle_col = ft.Column(spacing=4)
+
+        def rebuild_sat_toggles():
+            rows = []
+            for i, s in enumerate(state["sats"]):
+                def make_toggle(idx):
+                    def _on_chk(ev):
+                        state["sats"][idx]["enabled"] = ev.control.value
+                        save_config()
+                        recompute_passes()
+                        refresh_ui()
+                    return _on_chk
+
+                def make_delete(idx):
+                    def _on_del(ev):
+                        if len(state["sats"]) > 1:
+                            state["sats"].pop(idx)
+                            if state["selected_sat_idx"] >= len(state["sats"]):
+                                state["selected_sat_idx"] = 0
+                            sat_dropdown.options = build_dropdown_options()
+                            sat_dropdown.value = str(state["selected_sat_idx"])
+                            save_config()
+                            recompute_passes()
+                            rebuild_sat_toggles()
+                            refresh_ui()
+                    return _on_del
+
+                rows.append(
+                    ft.Row(
+                        [
+                            ft.Checkbox(
+                                label=f"{s['name']} ({s['norad']})",
+                                value=s.get("enabled", True),
+                                on_change=make_toggle(i),
+                                expand=True,
+                            ),
+                            ft.TextButton("Del", on_click=make_delete(i)),
+                        ],
+                        alignment=ft.MainAxisAlignment.SPACE_BETWEEN,
+                    )
+                )
+            sat_toggle_col.controls = rows
+
+        rebuild_sat_toggles()
+
+        def lookup_norad_click(ev):
+            if not tf_norad.value or not tf_norad.value.strip().isdigit():
+                lookup_status.value = "Enter a valid numeric NORAD ID first."
+                lookup_status.color = "#f87171"
+                page.update()
+                return
+            norad_id = int(tf_norad.value.strip())
+            lookup_status.value = f"Looking up NORAD {norad_id} on CelesTrak..."
+            lookup_status.color = "#38bdf8"
+            page.update()
+
+            def _worker():
+                try:
+                    u = f"https://celestrak.org/NORAD/elements/gp.php?CATNR={norad_id}&FORMAT=tle"
+                    raw = fetch_url_text(u, timeout=10)
+                    lines = [ln.strip() for ln in raw.splitlines() if ln.strip()]
+                    if len(lines) >= 3 and lines[1].startswith("1 ") and lines[2].startswith("2 "):
+                        sat_name = lines[0].strip()
+                        if not tf_name.value:
+                            tf_name.value = sat_name
+                        state["tles"][norad_id] = (lines[1], lines[2])
+                        lookup_status.value = f"Found: {sat_name} (TLE Ready)"
+                        lookup_status.color = "#4ade80"
+                    else:
+                        lookup_status.value = f"NORAD {norad_id} not found on CelesTrak."
+                        lookup_status.color = "#f87171"
+                except Exception as ex:
+                    lookup_status.value = f"Lookup error: {type(ex).__name__}"
+                    lookup_status.color = "#f87171"
+                page.update()
+
+            threading.Thread(target=_worker, daemon=True).start()
+
+        def add_sat_click(ev):
+            if not tf_norad.value or not tf_norad.value.strip().isdigit():
+                lookup_status.value = "Valid numeric NORAD ID is required."
+                lookup_status.color = "#f87171"
+                page.update()
+                return
+            norad_id = int(tf_norad.value.strip())
+            name = (tf_name.value or f"SAT-{norad_id}").strip().upper()
+            try:
+                dn = float(tf_dn.value.strip())
+            except Exception:
+                dn = 145.800
+            try:
+                up = float(tf_up.value.strip())
+            except Exception:
+                up = 0.0
+            tone = (tf_tone.value or "None").strip()
+            mode = (tf_mode.value or "FM Voice").strip()
+
+            new_sat = {
+                "name": name,
+                "norad": norad_id,
+                "up": up,
+                "dn": dn,
+                "tone": tone,
+                "mode": mode,
+                "enabled": True,
+            }
+            state["sats"].append(new_sat)
+            new_idx = len(state["sats"]) - 1
+            state["selected_sat_idx"] = new_idx
+            sat_dropdown.options = build_dropdown_options()
+            sat_dropdown.value = str(new_idx)
+            save_config()
+
+            def _fetch_and_update():
+                if norad_id not in state["tles"]:
+                    fetch_single_norad_tle(norad_id)
+                else:
+                    rebuild_satobjs()
+                    recompute_passes()
+                refresh_ui()
+
+            threading.Thread(target=_fetch_and_update, daemon=True).start()
+            page.close(dlg)
+            page.open(ft.SnackBar(ft.Text(f"Added {name} (NORAD {norad_id})!")))
+            refresh_ui()
+
+        dlg = ft.AlertDialog(
+            title=ft.Text("Add / Manage Satellites"),
+            content=ft.Column(
+                [
+                    ft.Row(
+                        [
+                            ft.Container(tf_norad, expand=True),
+                            make_button("Lookup", on_click=lookup_norad_click, bgcolor="#0284c7", color="#ffffff", height=40),
+                        ],
+                        spacing=8,
+                    ),
+                    lookup_status,
+                    tf_name,
+                    ft.Row(
+                        [
+                            ft.Container(tf_dn, expand=True),
+                            ft.Container(tf_up, expand=True),
+                        ],
+                        spacing=8,
+                    ),
+                    ft.Row(
+                        [
+                            ft.Container(tf_tone, expand=True),
+                            ft.Container(tf_mode, expand=True),
+                        ],
+                        spacing=8,
+                    ),
+                    ft.Divider(),
+                    ft.Text("Active Satellite Roster", weight=ft.FontWeight.BOLD, size=13, color="#38bdf8"),
+                    sat_toggle_col,
+                ],
+                tight=True,
+                scroll=ft.ScrollMode.AUTO,
+                spacing=8,
+            ),
+            actions=[
+                ft.TextButton("Close", on_click=lambda ev: page.close(dlg)),
+                make_button("Add Satellite", on_click=add_sat_click, bgcolor="#16a34a", color="#ffffff"),
+            ],
+        )
+        page.open(dlg)
 
     def open_qso_dialog(e):
         s = state["sats"][state["selected_sat_idx"]]
@@ -862,9 +1075,10 @@ def main(page: ft.Page):
                 ft.Row(
                     [
                         sat_dropdown,
+                        make_button("+ Sat", on_click=open_add_sat_dialog, bgcolor="#0284c7", color="#ffffff", height=40),
                         make_button("Log QSO", on_click=open_qso_dialog, bgcolor="#16a34a", color="#ffffff", height=40),
                     ],
-                    spacing=8,
+                    spacing=6,
                     vertical_alignment=ft.CrossAxisAlignment.CENTER,
                 ),
                 doppler_dn_txt,
