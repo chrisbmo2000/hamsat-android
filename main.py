@@ -4,6 +4,7 @@ import math
 import os
 import socket
 import ssl
+import threading
 import time
 import urllib.request
 from datetime import datetime, timedelta, timezone
@@ -26,7 +27,6 @@ _ORIG_GETADDRINFO = socket.getaddrinfo
 def _doh_query_ip(hostname: str):
     if hostname in _DNS_CACHE:
         return _DNS_CACHE[hostname]
-    # Check if already an IPv4 literal
     parts = hostname.split(".")
     if len(parts) == 4 and all(p.isdigit() for p in parts):
         return hostname
@@ -58,7 +58,6 @@ def _doh_query_ip(hostname: str):
             raw_resp = b"".join(chunks).decode("utf-8", errors="ignore")
             if "\r\n\r\n" in raw_resp:
                 body = raw_resp.split("\r\n\r\n", 1)[1].strip()
-                # Handle chunked JSON if present
                 if not body.startswith("{"):
                     s_idx = body.find("{")
                     e_idx = body.rfind("}")
@@ -401,8 +400,8 @@ def main(page: ft.Page):
         "kp": "--",
         "sfi": "--",
         "sky": "--",
-        "net_diag": "Booting...",
-        "tle_status": "Initializing...",
+        "net_diag": "Starting...",
+        "tle_status": "Loading TLEs...",
         "last_tle_fetch": 0.0,
         "last_wx_fetch": 0.0,
         "qsos": [],
@@ -760,7 +759,7 @@ def main(page: ft.Page):
 
         rebuild_sat_toggles()
 
-        async def lookup_norad_click(ev):
+        def lookup_norad_click(ev):
             if not tf_norad.value or not tf_norad.value.strip().isdigit():
                 lookup_status.value = "Enter a valid numeric NORAD ID first."
                 lookup_status.color = "#f87171"
@@ -772,29 +771,29 @@ def main(page: ft.Page):
             page.update()
 
             def _do_lookup():
-                u = f"https://celestrak.org/NORAD/elements/gp.php?CATNR={norad_id}&FORMAT=tle"
-                return fetch_url_text(u, timeout=10)
-
-            try:
-                raw = await asyncio.to_thread(_do_lookup)
-                lines = [ln.strip() for ln in raw.splitlines() if ln.strip()]
-                if len(lines) >= 3 and lines[1].startswith("1 ") and lines[2].startswith("2 "):
-                    sat_name = lines[0].strip()
-                    if not tf_name.value:
-                        tf_name.value = sat_name
-                    state["tles"][norad_id] = (lines[1], lines[2])
-                    lookup_status.value = f"Found: {sat_name} (TLE Ready)"
-                    lookup_status.color = "#4ade80"
-                else:
-                    lookup_status.value = f"NORAD {norad_id} not found on CelesTrak."
+                try:
+                    u = f"https://celestrak.org/NORAD/elements/gp.php?CATNR={norad_id}&FORMAT=tle"
+                    raw = fetch_url_text(u, timeout=10)
+                    lines = [ln.strip() for ln in raw.splitlines() if ln.strip()]
+                    if len(lines) >= 3 and lines[1].startswith("1 ") and lines[2].startswith("2 "):
+                        sat_name = lines[0].strip()
+                        if not tf_name.value:
+                            tf_name.value = sat_name
+                        state["tles"][norad_id] = (lines[1], lines[2])
+                        lookup_status.value = f"Found: {sat_name} (TLE Ready)"
+                        lookup_status.color = "#4ade80"
+                    else:
+                        lookup_status.value = f"NORAD {norad_id} not found on CelesTrak."
+                        lookup_status.color = "#f87171"
+                except Exception as ex:
+                    reason = getattr(ex, "reason", ex)
+                    lookup_status.value = f"Lookup error: {str(reason)[:45]}"
                     lookup_status.color = "#f87171"
-            except Exception as ex:
-                reason = getattr(ex, "reason", ex)
-                lookup_status.value = f"Lookup error: {str(reason)[:45]}"
-                lookup_status.color = "#f87171"
-            page.update()
+                page.update()
 
-        async def add_sat_click(ev):
+            threading.Thread(target=_do_lookup, daemon=True).start()
+
+        def add_sat_click(ev):
             if not tf_norad.value or not tf_norad.value.strip().isdigit():
                 lookup_status.value = "Valid numeric NORAD ID is required."
                 lookup_status.color = "#f87171"
@@ -832,12 +831,15 @@ def main(page: ft.Page):
             hide_dialog(page, dlg)
             show_toast(page, f"Added {name} (NORAD {norad_id})!")
 
-            if norad_id not in state["tles"]:
-                await asyncio.to_thread(fetch_single_norad_tle, norad_id)
-            else:
-                rebuild_satobjs()
-                recompute_passes()
-            refresh_ui()
+            def _fetch_new():
+                if norad_id not in state["tles"]:
+                    fetch_single_norad_tle(norad_id)
+                else:
+                    rebuild_satobjs()
+                    recompute_passes()
+                refresh_ui()
+
+            threading.Thread(target=_fetch_new, daemon=True).start()
 
         dlg = ft.AlertDialog(
             title=ft.Text("Add / Manage Satellites"),
@@ -947,17 +949,21 @@ def main(page: ft.Page):
                         return
                 except Exception:
                     pass
-            try:
-                raw_ip = await asyncio.to_thread(fetch_url_text, "https://ipwho.is/", 6)
-                d = json.loads(raw_ip)
-                if d.get("success"):
-                    lat, lon = float(d["latitude"]), float(d["longitude"])
-                    g = latlon_to_grid(lat, lon)
-                    tf_grid.value = g
-                    state["lat"], state["lon"], state["grid"] = lat, lon, g
-                    page.update()
-            except Exception:
-                pass
+
+            def _ip_geo():
+                try:
+                    raw_ip = fetch_url_text("https://ipwho.is/", timeout=6)
+                    d = json.loads(raw_ip)
+                    if d.get("success"):
+                        lat, lon = float(d["latitude"]), float(d["longitude"])
+                        g = latlon_to_grid(lat, lon)
+                        tf_grid.value = g
+                        state["lat"], state["lon"], state["grid"] = lat, lon, g
+                        page.update()
+                except Exception:
+                    pass
+
+            threading.Thread(target=_ip_geo, daemon=True).start()
 
         def save_settings(ev):
             state["callsign"] = tf_call.value.strip().upper() or "WSNS675"
@@ -1031,7 +1037,7 @@ def main(page: ft.Page):
 
         hdr_station.value = f"{state['callsign']} | {state['grid']} ({state['lat']:.2f}, {state['lon']:.2f})"
         hdr_wx.value = f"Kp: {state['kp']} | SFI: {state['sfi']} | Sky: {state['sky']}"
-        diag_suffix = f" | {state['net_diag']}" if state["net_diag"] != "OK" else ""
+        diag_suffix = f" | {state['net_diag']}" if state["net_diag"] not in ("OK", "Starting...") else ""
         hdr_tle.value = f"{state['tle_status']}{diag_suffix} | {now_local.strftime('%I:%M:%S %p')}"
 
         active_now = []
@@ -1133,12 +1139,14 @@ def main(page: ft.Page):
         pass_list_col.controls = pass_rows
         page.update()
 
-    async def manual_refresh(e):
-        state["tle_status"] = "Refreshing..."
-        refresh_ui()
-        await asyncio.to_thread(fetch_tles)
-        await asyncio.to_thread(fetch_weather)
-        refresh_ui()
+    def manual_refresh(e):
+        def _run():
+            state["tle_status"] = "Refreshing..."
+            refresh_ui()
+            fetch_tles()
+            fetch_weather()
+            refresh_ui()
+        threading.Thread(target=_run, daemon=True).start()
 
     # ==========================================
     # BUILD MAIN PAGE LAYOUT (FULL WIDTH SAFEAREA)
@@ -1251,29 +1259,30 @@ def main(page: ft.Page):
         )
     )
 
-    async def async_bg_loop():
-        state["tles"].update(FALLBACK_TLES)
-        rebuild_satobjs()
-        recompute_passes()
-        refresh_ui()
+    # Render fallback TLE passes immediately on startup before background fetch runs
+    state["tles"].update(FALLBACK_TLES)
+    rebuild_satobjs()
+    recompute_passes()
+    refresh_ui()
 
-        await asyncio.to_thread(fetch_tles)
-        await asyncio.to_thread(fetch_weather)
+    def bg_worker():
+        fetch_tles()
+        fetch_weather()
         refresh_ui()
 
         while True:
-            await asyncio.sleep(2.0)
+            time.sleep(2.0)
             now = time.time()
             if now - state["last_tle_fetch"] > 21600:
-                await asyncio.to_thread(fetch_tles)
+                fetch_tles()
             if now - state["last_wx_fetch"] > 900:
-                await asyncio.to_thread(fetch_weather)
+                fetch_weather()
             try:
                 refresh_ui()
             except Exception:
                 pass
 
-    page.run_task(async_bg_loop)
+    threading.Thread(target=bg_worker, daemon=True).start()
 
 if __name__ == "__main__":
     if hasattr(ft, "run"):
