@@ -4,7 +4,6 @@ import math
 import os
 import socket
 import ssl
-import threading
 import time
 import urllib.request
 from datetime import datetime, timedelta, timezone
@@ -102,7 +101,23 @@ def border_all(width=1, color="#334155"):
         right=ft.BorderSide(width, color),
     )
 
+# ==========================================
+# ANDROID-SAFE NETWORK FETCHER
+# ==========================================
+def resolve_ipv4(host: str):
+    try:
+        infos = socket.getaddrinfo(host, 443, socket.AF_INET, socket.SOCK_STREAM)
+        if infos:
+            return infos[0][4][0]
+    except Exception:
+        pass
+    return None
+
 def fetch_url_text(url: str, timeout: int = 12) -> str:
+    opener = urllib.request.build_opener(
+        urllib.request.ProxyHandler({}),
+        urllib.request.HTTPSHandler(context=SSL_CTX),
+    )
     req = urllib.request.Request(
         url,
         headers={
@@ -111,12 +126,71 @@ def fetch_url_text(url: str, timeout: int = 12) -> str:
         },
     )
     try:
-        with urllib.request.urlopen(req, timeout=timeout, context=SSL_CTX) as resp:
+        with opener.open(req, timeout=timeout) as resp:
             return resp.read().decode("utf-8", errors="ignore")
-    except Exception:
-        fallback_ctx = ssl._create_unverified_context()
-        with urllib.request.urlopen(req, timeout=timeout, context=fallback_ctx) as resp:
-            return resp.read().decode("utf-8", errors="ignore")
+    except Exception as first_err:
+        # Fallback 1: unverified SSL context with ProxyHandler({})
+        try:
+            unverified_opener = urllib.request.build_opener(
+                urllib.request.ProxyHandler({}),
+                urllib.request.HTTPSHandler(context=ssl._create_unverified_context()),
+            )
+            with unverified_opener.open(req, timeout=timeout) as resp:
+                return resp.read().decode("utf-8", errors="ignore")
+        except Exception:
+            pass
+
+        # Fallback 2: direct IPv4 socket connection (bypasses Android IPv6/DNS bugs)
+        try:
+            from urllib.parse import urlparse
+            parsed = urlparse(url)
+            host = parsed.hostname
+            path = parsed.path or "/"
+            if parsed.query:
+                path += "?" + parsed.query
+            ip = resolve_ipv4(host)
+            if ip:
+                ctx = ssl._create_unverified_context()
+                raw_sock = socket.create_connection((ip, 443), timeout=timeout)
+                tls_sock = ctx.wrap_socket(raw_sock, server_hostname=host)
+                http_req = (
+                    f"GET {path} HTTP/1.1\r\n"
+                    f"Host: {host}\r\n"
+                    f"User-Agent: HamSatMobile/1.0\r\n"
+                    f"Connection: close\r\n\r\n"
+                ).encode("ascii")
+                tls_sock.sendall(http_req)
+                chunks = []
+                while True:
+                    data = tls_sock.recv(4096)
+                    if not data:
+                        break
+                    chunks.append(data)
+                tls_sock.close()
+                raw_resp = b"".join(chunks).decode("utf-8", errors="ignore")
+                if "\r\n\r\n" in raw_resp:
+                    header_part, body_part = raw_resp.split("\r\n\r\n", 1)
+                    if "Transfer-Encoding: chunked" in header_part:
+                        decoded = []
+                        idx = 0
+                        while idx < len(body_part):
+                            nl = body_part.find("\r\n", idx)
+                            if nl == -1:
+                                break
+                            size_str = body_part[idx:nl].strip().split(";")[0]
+                            if not size_str:
+                                idx = nl + 2
+                                continue
+                            chunk_len = int(size_str, 16)
+                            if chunk_len == 0:
+                                break
+                            decoded.append(body_part[nl + 2 : nl + 2 + chunk_len])
+                            idx = nl + 2 + chunk_len + 2
+                        return "".join(decoded)
+                    return body_part
+        except Exception:
+            pass
+        raise first_err
 
 # ==========================================
 # CONSTANTS & DEFAULT SATELLITE CATALOG
@@ -415,7 +489,8 @@ def main(page: ft.Page):
                         except ValueError:
                             pass
             except Exception as ex:
-                last_err = f"{type(ex).__name__}: {str(ex)[:35]}"
+                reason = getattr(ex, "reason", ex)
+                last_err = f"{type(ex).__name__}: {str(reason)[:45]}"
 
         for s in state["sats"]:
             n = int(s["norad"])
@@ -451,7 +526,8 @@ def main(page: ft.Page):
                 kp_val = float(latest_row[1]) if isinstance(latest_row, list) else float(latest_row)
                 state["kp"] = f"{kp_val:.1f}"
         except Exception as ex:
-            errs.append(f"Kp:{type(ex).__name__}")
+            reason = getattr(ex, "reason", ex)
+            errs.append(f"Kp:{str(reason)[:22]}")
 
         try:
             raw_sfi = fetch_url_text("https://services.swpc.noaa.gov/products/summary/10cm-flux.json", timeout=10)
@@ -459,7 +535,8 @@ def main(page: ft.Page):
             if isinstance(data, dict) and "Flux" in data:
                 state["sfi"] = str(data["Flux"])
         except Exception as ex:
-            errs.append(f"SFI:{type(ex).__name__}")
+            reason = getattr(ex, "reason", ex)
+            errs.append(f"SFI:{str(reason)[:22]}")
 
         try:
             url = (
@@ -472,9 +549,10 @@ def main(page: ft.Page):
             if cc is not None:
                 state["sky"] = f"{cc}% Cloud"
         except Exception as ex:
-            errs.append(f"Sky:{type(ex).__name__}")
+            reason = getattr(ex, "reason", ex)
+            errs.append(f"Sky:{str(reason)[:22]}")
 
-        state["net_diag"] = "OK" if not errs else " ".join(errs)
+        state["net_diag"] = "OK" if not errs else " | ".join(errs[:1])
         state["last_wx_fetch"] = time.time()
 
     def recompute_passes():
@@ -709,7 +787,8 @@ def main(page: ft.Page):
                     lookup_status.value = f"NORAD {norad_id} not found on CelesTrak."
                     lookup_status.color = "#f87171"
             except Exception as ex:
-                lookup_status.value = f"Lookup error: {type(ex).__name__}: {str(ex)[:40]}"
+                reason = getattr(ex, "reason", ex)
+                lookup_status.value = f"Lookup error: {str(reason)[:45]}"
                 lookup_status.color = "#f87171"
             page.update()
 
@@ -950,7 +1029,7 @@ def main(page: ft.Page):
 
         hdr_station.value = f"{state['callsign']} | {state['grid']} ({state['lat']:.2f}, {state['lon']:.2f})"
         hdr_wx.value = f"Kp: {state['kp']} | SFI: {state['sfi']} | Sky: {state['sky']}"
-        diag_suffix = f" | Net: {state['net_diag']}" if state["net_diag"] != "OK" else ""
+        diag_suffix = f" | {state['net_diag']}" if state["net_diag"] != "OK" else ""
         hdr_tle.value = f"{state['tle_status']}{diag_suffix} | {now_local.strftime('%I:%M:%S %p')}"
 
         active_now = []
