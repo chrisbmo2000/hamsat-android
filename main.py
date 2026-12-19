@@ -16,6 +16,76 @@ try:
 except Exception:
     SSL_CTX = ssl._create_unverified_context()
 
+# ==========================================
+# ANDROID DNS-OVER-HTTPS (DoH) RESOLVER PATCH
+# Fixes "[Errno 7] No address associated with hostname" on Android
+# ==========================================
+_DNS_CACHE = {}
+_ORIG_GETADDRINFO = socket.getaddrinfo
+
+def _doh_query_ip(hostname: str):
+    if hostname in _DNS_CACHE:
+        return _DNS_CACHE[hostname]
+    # Check if already an IPv4 literal
+    parts = hostname.split(".")
+    if len(parts) == 4 and all(p.isdigit() for p in parts):
+        return hostname
+
+    doh_endpoints = [
+        ("1.1.1.1", f"/dns-query?name={hostname}&type=A"),
+        ("8.8.8.8", f"/resolve?name={hostname}&type=A"),
+        ("9.9.9.9", f"/dns-query?name={hostname}&type=A"),
+    ]
+    ctx = ssl._create_unverified_context()
+    for dns_ip, path in doh_endpoints:
+        try:
+            raw_sock = socket.create_connection((dns_ip, 443), timeout=5)
+            tls_sock = ctx.wrap_socket(raw_sock, server_hostname=dns_ip)
+            req = (
+                f"GET {path} HTTP/1.1\r\n"
+                f"Host: {dns_ip}\r\n"
+                f"Accept: application/dns-json\r\n"
+                f"Connection: close\r\n\r\n"
+            ).encode("ascii")
+            tls_sock.sendall(req)
+            chunks = []
+            while True:
+                data = tls_sock.recv(4096)
+                if not data:
+                    break
+                chunks.append(data)
+            tls_sock.close()
+            raw_resp = b"".join(chunks).decode("utf-8", errors="ignore")
+            if "\r\n\r\n" in raw_resp:
+                body = raw_resp.split("\r\n\r\n", 1)[1].strip()
+                # Handle chunked JSON if present
+                if not body.startswith("{"):
+                    s_idx = body.find("{")
+                    e_idx = body.rfind("}")
+                    if s_idx != -1 and e_idx != -1:
+                        body = body[s_idx : e_idx + 1]
+                payload = json.loads(body)
+                for ans in payload.get("Answer", []):
+                    if ans.get("type") == 1 and ans.get("data"):
+                        ip_addr = ans["data"].strip()
+                        _DNS_CACHE[hostname] = ip_addr
+                        return ip_addr
+        except Exception:
+            continue
+    return None
+
+def _android_getaddrinfo(host, port, family=0, type=0, proto=0, flags=0):
+    try:
+        return _ORIG_GETADDRINFO(host, port, family, type, proto, flags)
+    except socket.gaierror:
+        if isinstance(host, str):
+            resolved_ip = _doh_query_ip(host)
+            if resolved_ip:
+                return _ORIG_GETADDRINFO(resolved_ip, port, socket.AF_INET, type, proto, flags)
+        raise
+
+socket.getaddrinfo = _android_getaddrinfo
+
 try:
     from sgp4.api import Satrec, jday
     HAS_SGP4 = True
@@ -101,23 +171,7 @@ def border_all(width=1, color="#334155"):
         right=ft.BorderSide(width, color),
     )
 
-# ==========================================
-# ANDROID-SAFE NETWORK FETCHER
-# ==========================================
-def resolve_ipv4(host: str):
-    try:
-        infos = socket.getaddrinfo(host, 443, socket.AF_INET, socket.SOCK_STREAM)
-        if infos:
-            return infos[0][4][0]
-    except Exception:
-        pass
-    return None
-
 def fetch_url_text(url: str, timeout: int = 12) -> str:
-    opener = urllib.request.build_opener(
-        urllib.request.ProxyHandler({}),
-        urllib.request.HTTPSHandler(context=SSL_CTX),
-    )
     req = urllib.request.Request(
         url,
         headers={
@@ -126,71 +180,19 @@ def fetch_url_text(url: str, timeout: int = 12) -> str:
         },
     )
     try:
+        opener = urllib.request.build_opener(
+            urllib.request.ProxyHandler({}),
+            urllib.request.HTTPSHandler(context=SSL_CTX),
+        )
         with opener.open(req, timeout=timeout) as resp:
             return resp.read().decode("utf-8", errors="ignore")
-    except Exception as first_err:
-        # Fallback 1: unverified SSL context with ProxyHandler({})
-        try:
-            unverified_opener = urllib.request.build_opener(
-                urllib.request.ProxyHandler({}),
-                urllib.request.HTTPSHandler(context=ssl._create_unverified_context()),
-            )
-            with unverified_opener.open(req, timeout=timeout) as resp:
-                return resp.read().decode("utf-8", errors="ignore")
-        except Exception:
-            pass
-
-        # Fallback 2: direct IPv4 socket connection (bypasses Android IPv6/DNS bugs)
-        try:
-            from urllib.parse import urlparse
-            parsed = urlparse(url)
-            host = parsed.hostname
-            path = parsed.path or "/"
-            if parsed.query:
-                path += "?" + parsed.query
-            ip = resolve_ipv4(host)
-            if ip:
-                ctx = ssl._create_unverified_context()
-                raw_sock = socket.create_connection((ip, 443), timeout=timeout)
-                tls_sock = ctx.wrap_socket(raw_sock, server_hostname=host)
-                http_req = (
-                    f"GET {path} HTTP/1.1\r\n"
-                    f"Host: {host}\r\n"
-                    f"User-Agent: HamSatMobile/1.0\r\n"
-                    f"Connection: close\r\n\r\n"
-                ).encode("ascii")
-                tls_sock.sendall(http_req)
-                chunks = []
-                while True:
-                    data = tls_sock.recv(4096)
-                    if not data:
-                        break
-                    chunks.append(data)
-                tls_sock.close()
-                raw_resp = b"".join(chunks).decode("utf-8", errors="ignore")
-                if "\r\n\r\n" in raw_resp:
-                    header_part, body_part = raw_resp.split("\r\n\r\n", 1)
-                    if "Transfer-Encoding: chunked" in header_part:
-                        decoded = []
-                        idx = 0
-                        while idx < len(body_part):
-                            nl = body_part.find("\r\n", idx)
-                            if nl == -1:
-                                break
-                            size_str = body_part[idx:nl].strip().split(";")[0]
-                            if not size_str:
-                                idx = nl + 2
-                                continue
-                            chunk_len = int(size_str, 16)
-                            if chunk_len == 0:
-                                break
-                            decoded.append(body_part[nl + 2 : nl + 2 + chunk_len])
-                            idx = nl + 2 + chunk_len + 2
-                        return "".join(decoded)
-                    return body_part
-        except Exception:
-            pass
-        raise first_err
+    except Exception:
+        fallback_opener = urllib.request.build_opener(
+            urllib.request.ProxyHandler({}),
+            urllib.request.HTTPSHandler(context=ssl._create_unverified_context()),
+        )
+        with fallback_opener.open(req, timeout=timeout) as resp:
+            return resp.read().decode("utf-8", errors="ignore")
 
 # ==========================================
 # CONSTANTS & DEFAULT SATELLITE CATALOG
