@@ -3,12 +3,19 @@ import json
 import math
 import os
 import socket
+import ssl
 import threading
 import time
 import urllib.request
 from datetime import datetime, timedelta, timezone
 
 import flet as ft
+
+try:
+    import certifi
+    SSL_CTX = ssl.create_default_context(cafile=certifi.where())
+except Exception:
+    SSL_CTX = ssl._create_unverified_context()
 
 try:
     from sgp4.api import Satrec, jday
@@ -21,7 +28,6 @@ try:
     HAS_GEO = True
 except ImportError:
     HAS_GEO = False
-
 
 # ==========================================
 # FLET VERSION COMPATIBILITY WRAPPERS
@@ -44,24 +50,15 @@ def make_button(text, on_click=None, bgcolor=None, color=None, height=36):
         height=height,
     )
 
-
 def pad_sym(h=0, v=0):
     if hasattr(ft, "padding") and hasattr(ft.padding, "symmetric"):
         return ft.padding.symmetric(horizontal=h, vertical=v)
     return ft.Padding(left=h, top=v, right=h, bottom=v)
 
-
 def pad_all(val=0):
     if hasattr(ft, "padding") and hasattr(ft.padding, "all"):
         return ft.padding.all(val)
     return ft.Padding(left=val, top=val, right=val, bottom=val)
-
-
-def pad_only(left=0, top=0, right=0, bottom=0):
-    if hasattr(ft, "padding") and hasattr(ft.padding, "only"):
-        return ft.padding.only(left=left, top=top, right=right, bottom=bottom)
-    return ft.Padding(left=left, top=top, right=right, bottom=bottom)
-
 
 def border_all(width=1, color="#334155"):
     if hasattr(ft, "border") and hasattr(ft.border, "all"):
@@ -73,6 +70,15 @@ def border_all(width=1, color="#334155"):
         right=ft.BorderSide(width, color),
     )
 
+def fetch_url_text(url: str, timeout: int = 10) -> str:
+    req = urllib.request.Request(url, headers={"User-Agent": "HamSatMobile/1.0"})
+    try:
+        with urllib.request.urlopen(req, timeout=timeout, context=SSL_CTX) as resp:
+            return resp.read().decode("utf-8", errors="ignore")
+    except Exception:
+        fallback_ctx = ssl._create_unverified_context()
+        with urllib.request.urlopen(req, timeout=timeout, context=fallback_ctx) as resp:
+            return resp.read().decode("utf-8", errors="ignore")
 
 # ==========================================
 # CONSTANTS & DEFAULT SATELLITE CATALOG
@@ -113,7 +119,6 @@ C_SPEED = 299792.458
 R_EARTH = 6378.137
 F_EARTH = 1.0 / 298.257223563
 
-
 # ==========================================
 # ASTRODYNAMICS & GRID MATH
 # ==========================================
@@ -133,7 +138,6 @@ def grid_to_latlon(grid: str):
         lat += 0.5
     return lat, lon
 
-
 def latlon_to_grid(lat: float, lon: float) -> str:
     lon_adj = lon + 180.0
     lat_adj = lat + 90.0
@@ -149,7 +153,6 @@ def latlon_to_grid(lat: float, lon: float) -> str:
     sub2 = chr(int(rem_lat2 / (1.0 / 24.0)) + ord("a"))
     return f"{f1}{f2}{s1}{s2}{sub1}{sub2}"
 
-
 def gst_from_jd(jd: float) -> float:
     t = (jd - 2451545.0) / 36525.0
     gmst = (
@@ -160,7 +163,6 @@ def gst_from_jd(jd: float) -> float:
     )
     return math.radians(gmst % 360.0)
 
-
 def observer_ecef(lat_deg: float, lon_deg: float, alt_km: float = 0.25):
     lat = math.radians(lat_deg)
     lon = math.radians(lon_deg)
@@ -170,7 +172,6 @@ def observer_ecef(lat_deg: float, lon_deg: float, alt_km: float = 0.25):
     y = (n + alt_km) * math.cos(lat) * math.sin(lon)
     z = (n * (1.0 - e2) + alt_km) * math.sin(lat)
     return (x, y, z)
-
 
 def sat_look_angles(satrec, dt_utc: datetime, obs_lat: float, obs_lon: float):
     jd, fr = jday(
@@ -210,7 +211,6 @@ def sat_look_angles(satrec, dt_utc: datetime, obs_lat: float, obs_lon: float):
     az = (math.degrees(math.atan2(east, -south)) + 360.0) % 360.0
     range_rate = (dx * vx + dy * vy + dz * vz) / rng
     return {"az": az, "el": el, "range": rng, "rr": range_rate}
-
 
 def predict_passes(satrec, start_utc: datetime, obs_lat: float, obs_lon: float, hours=12, min_el=5.0):
     passes = []
@@ -256,12 +256,10 @@ def predict_passes(satrec, start_utc: datetime, obs_lat: float, obs_lon: float, 
         t += step
     return passes
 
-
 def calc_doppler(up_mhz: float, dn_mhz: float, range_rate_kms: float):
     dn_shift = dn_mhz * (1.0 - range_rate_kms / C_SPEED) if dn_mhz > 0 else 0.0
     up_shift = up_mhz * (1.0 + range_rate_kms / C_SPEED) if up_mhz > 0 else 0.0
     return up_shift, dn_shift
-
 
 # ==========================================
 # MAIN APPLICATION
@@ -350,20 +348,20 @@ def main(page: ft.Page):
             "https://celestrak.org/NORAD/elements/gp.php?GROUP=stations&FORMAT=tle",
         ]
         found = {}
+        last_err = ""
         for u in urls:
             try:
-                req = urllib.request.Request(u, headers={"User-Agent": "HamSatMobile/1.0"})
-                with urllib.request.urlopen(req, timeout=10) as resp:
-                    lines = [ln.strip() for ln in resp.read().decode("utf-8", errors="ignore").splitlines() if ln.strip()]
-                    for i in range(len(lines) - 2):
-                        if lines[i + 1].startswith("1 ") and lines[i + 2].startswith("2 "):
-                            try:
-                                norad = int(lines[i + 1][2:7].strip())
-                                found[norad] = (lines[i + 1], lines[i + 2])
-                            except ValueError:
-                                pass
-            except Exception:
-                pass
+                raw = fetch_url_text(u, timeout=12)
+                lines = [ln.strip() for ln in raw.splitlines() if ln.strip()]
+                for i in range(len(lines) - 2):
+                    if lines[i + 1].startswith("1 ") and lines[i + 2].startswith("2 "):
+                        try:
+                            norad = int(lines[i + 1][2:7].strip())
+                            found[norad] = (lines[i + 1], lines[i + 2])
+                        except ValueError:
+                            pass
+            except Exception as ex:
+                last_err = type(ex).__name__
         if found:
             state["tles"].update(found)
             state["tle_status"] = f"TLE Live ({len(found)} sats)"
@@ -371,32 +369,26 @@ def main(page: ft.Page):
         else:
             if not state["tles"]:
                 state["tles"].update(FALLBACK_TLES)
-            state["tle_status"] = "TLE Offline (Cached)"
+            state["tle_status"] = f"TLE Cached ({last_err or 'Offline'})"
         rebuild_satobjs()
         recompute_passes()
 
     def fetch_weather():
         try:
-            req = urllib.request.Request(
-                "https://services.swpc.noaa.gov/products/noaa-planetary-k-index.json",
-                headers={"User-Agent": "HamSatMobile/1.0"},
-            )
-            with urllib.request.urlopen(req, timeout=8) as resp:
-                data = json.loads(resp.read().decode())
-                if len(data) > 1:
-                    state["kp"] = f"{float(data[-1][1]):.1f}"
+            raw_kp = fetch_url_text("https://services.swpc.noaa.gov/products/noaa-planetary-k-index.json", timeout=10)
+            data = json.loads(raw_kp)
+            if isinstance(data, list) and len(data) > 1:
+                latest_row = data[-1]
+                kp_val = float(latest_row[1]) if isinstance(latest_row, list) else float(latest_row)
+                state["kp"] = f"{kp_val:.1f}"
         except Exception:
             pass
 
         try:
-            req = urllib.request.Request(
-                "https://services.swpc.noaa.gov/products/summary/10cm-flux.json",
-                headers={"User-Agent": "HamSatMobile/1.0"},
-            )
-            with urllib.request.urlopen(req, timeout=8) as resp:
-                data = json.loads(resp.read().decode())
-                if "Flux" in data:
-                    state["sfi"] = str(data["Flux"])
+            raw_sfi = fetch_url_text("https://services.swpc.noaa.gov/products/summary/10cm-flux.json", timeout=10)
+            data = json.loads(raw_sfi)
+            if isinstance(data, dict) and "Flux" in data:
+                state["sfi"] = str(data["Flux"])
         except Exception:
             pass
 
@@ -405,12 +397,11 @@ def main(page: ft.Page):
                 f"https://api.open-meteo.com/v1/forecast?"
                 f"latitude={state['lat']:.3f}&longitude={state['lon']:.3f}&current=cloud_cover"
             )
-            req = urllib.request.Request(url, headers={"User-Agent": "HamSatMobile/1.0"})
-            with urllib.request.urlopen(req, timeout=8) as resp:
-                data = json.loads(resp.read().decode())
-                cc = data.get("current", {}).get("cloud_cover", None)
-                if cc is not None:
-                    state["sky"] = f"{cc}% Cloud"
+            raw_wx = fetch_url_text(url, timeout=10)
+            data = json.loads(raw_wx)
+            cc = data.get("current", {}).get("cloud_cover", None)
+            if cc is not None:
+                state["sky"] = f"{cc}% Cloud"
         except Exception:
             pass
         state["last_wx_fetch"] = time.time()
@@ -444,10 +435,12 @@ def main(page: ft.Page):
             return
         try:
             with socket.create_connection((state["cat_ip"], int(state["cat_port"])), timeout=0.6) as sock:
-                cmd_dn = f"F {int(dn_mhz * 1_000_000)}\n".encode()
+                cmd_dn = f"F {int(dn_mhz * 1_000_000)}
+".encode()
                 sock.sendall(cmd_dn)
                 if up_mhz > 0:
-                    cmd_up = f"I {int(up_mhz * 1_000_000)}\n".encode()
+                    cmd_up = f"I {int(up_mhz * 1_000_000)}
+".encode()
                     sock.sendall(cmd_up)
         except Exception:
             pass
@@ -626,15 +619,14 @@ def main(page: ft.Page):
                 except Exception:
                     pass
             try:
-                req = urllib.request.Request("https://ipwho.is/", headers={"User-Agent": "HamSatMobile/1.0"})
-                with urllib.request.urlopen(req, timeout=5) as resp:
-                    d = json.loads(resp.read().decode())
-                    if d.get("success"):
-                        lat, lon = float(d["latitude"]), float(d["longitude"])
-                        g = latlon_to_grid(lat, lon)
-                        tf_grid.value = g
-                        state["lat"], state["lon"], state["grid"] = lat, lon, g
-                        page.update()
+                raw_ip = fetch_url_text("https://ipwho.is/", timeout=6)
+                d = json.loads(raw_ip)
+                if d.get("success"):
+                    lat, lon = float(d["latitude"]), float(d["longitude"])
+                    g = latlon_to_grid(lat, lon)
+                    tf_grid.value = g
+                    state["lat"], state["lon"], state["grid"] = lat, lon, g
+                    page.update()
             except Exception:
                 pass
 
@@ -811,6 +803,13 @@ def main(page: ft.Page):
         pass_list_col.controls = pass_rows
         page.update()
 
+    def manual_refresh(e):
+        def _run():
+            fetch_tles()
+            fetch_weather()
+            refresh_ui()
+        threading.Thread(target=_run, daemon=True).start()
+
     # ==========================================
     # BUILD MAIN PAGE LAYOUT (FULL WIDTH SAFEAREA)
     # ==========================================
@@ -888,7 +887,7 @@ def main(page: ft.Page):
                 ft.Row(
                     [
                         ft.Text("Upcoming Passes (Next 12h)", weight=ft.FontWeight.BOLD, size=14, color="#f8fafc", expand=True),
-                        make_button("Refresh", on_click=lambda e: threading.Thread(target=fetch_tles, daemon=True).start(), bgcolor="#334155", color="#f8fafc", height=30),
+                        make_button("Refresh", on_click=manual_refresh, bgcolor="#334155", color="#f8fafc", height=30),
                     ],
                     alignment=ft.MainAxisAlignment.SPACE_BETWEEN,
                 ),
@@ -944,7 +943,6 @@ def main(page: ft.Page):
                 pass
 
     threading.Thread(target=bg_worker, daemon=True).start()
-
 
 if __name__ == "__main__":
     if hasattr(ft, "run"):
