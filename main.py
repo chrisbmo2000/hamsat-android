@@ -283,26 +283,35 @@ def main(page: ft.Page):
     page.bgcolor = "#0B111A"
     page.padding = 10
 
+    data_dir = os.path.join(os.path.expanduser("~"), ".hamsat_monitor")
+    os.makedirs(data_dir, exist_ok=True)
+
     def load_json_store(key, fallback):
+        fp = os.path.join(data_dir, f"{key}.json")
         try:
-            raw = page.client_storage.get(key)
-            if raw:
-                return json.loads(raw)
+            if os.path.exists(fp):
+                with open(fp, "r", encoding="utf-8") as sf:
+                    return json.load(sf)
         except Exception:
             pass
         return json.loads(json.dumps(fallback))
 
     def save_json_store(key, value):
+        fp = os.path.join(data_dir, f"{key}.json")
         try:
-            page.client_storage.set(key, json.dumps(value))
+            with open(fp, "w", encoding="utf-8") as sf:
+                json.dump(value, sf, indent=2)
         except Exception:
             pass
 
     station = load_json_store("hamsat_station_v1", DEFAULT_STATION)
     sat_configs = load_json_store("hamsat_sats_v1", DEFAULT_SATELLITES)
+    tle_cache_fp = os.path.join(data_dir, "hamsat_tle_cache_v1.txt")
     tle_cache_text = ""
     try:
-        tle_cache_text = page.client_storage.get("hamsat_tle_cache_v1") or ""
+        if os.path.exists(tle_cache_fp):
+            with open(tle_cache_fp, "r", encoding="utf-8") as tf:
+                tle_cache_text = tf.read()
     except Exception:
         tle_cache_text = ""
 
@@ -575,7 +584,8 @@ def main(page: ft.Page):
         if cat:
             tle_cache_text = merged
             try:
-                page.client_storage.set("hamsat_tle_cache_v1", tle_cache_text)
+                with open(tle_cache_fp, "w", encoding="utf-8") as tf:
+                    tf.write(tle_cache_text)
             except Exception:
                 pass
             rebuild_sat_states()
@@ -606,18 +616,18 @@ def main(page: ft.Page):
             header_sub.value = f"{station['callsign']} | {station['grid']} | Min El {station['min_el']:.0f}° | {APP_VERSION}"
             header_sub.update()
             rebuild_sat_states()
-            page.close(dlg)
+            page.pop_dialog()
             refresh_ui()
 
         dlg = ft.AlertDialog(
             title=ft.Text("Station Settings"),
             content=ft.Column(tight=True, spacing=10, controls=[cs_field, grid_field, el_field]),
             actions=[
-                ft.TextButton("Cancel", on_click=lambda ev: page.close(dlg)),
-                ft.ElevatedButton("Save", on_click=save_station),
+                ft.TextButton("Cancel", on_click=lambda ev: page.pop_dialog()),
+                ft.Button(content="Save", on_click=save_station),
             ],
         )
-        page.open(dlg)
+        page.show_dialog(dlg)
 
     def open_add_sat_dialog(e):
         lbl_field = ft.TextField(label="Satellite Name (e.g. ISS)")
@@ -644,18 +654,18 @@ def main(page: ft.Page):
             save_json_store("hamsat_sats_v1", sat_configs)
             selected_norad[0] = nid
             rebuild_sat_states()
-            page.close(dlg)
+            page.pop_dialog()
             refresh_ui()
 
         dlg = ft.AlertDialog(
             title=ft.Text("Add Satellite"),
             content=ft.Column(tight=True, spacing=10, controls=[lbl_field, nid_field, dl_field, info_field]),
             actions=[
-                ft.TextButton("Cancel", on_click=lambda ev: page.close(dlg)),
-                ft.ElevatedButton("Add", on_click=add_sat),
+                ft.TextButton("Cancel", on_click=lambda ev: page.pop_dialog()),
+                ft.Button(content="Add", on_click=add_sat),
             ],
         )
-        page.open(dlg)
+        page.show_dialog(dlg)
 
     def zoom_step(mult):
         radar_zoom[0] = max(1.0, min(6.0, radar_zoom[0] * mult))
@@ -708,7 +718,7 @@ def main(page: ft.Page):
                     ),
                 ),
                 ft.Container(
-                    alignment=ft.alignment.center,
+                    alignment=ft.Alignment.CENTER,
                     content=ft.Column(
                         horizontal_alignment=ft.CrossAxisAlignment.CENTER,
                         spacing=4,
@@ -748,4 +758,4 @@ def main(page: ft.Page):
 
 
 if __name__ == "__main__":
-    ft.app(target=main)
+    ft.run(main)
